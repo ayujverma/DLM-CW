@@ -1,3 +1,26 @@
-# DLM-CW
+# DLM-CW: do token edits erase diffusion-LM watermarks?
 
-Do token edits in diffusion language models (LLaDA 2.1) erase watermarks? Code arrives through pull requests.
+LLaDA 2.1 can go back and edit tokens it has already committed. This repo measures whether those edits
+fix wrong answers, and whether they erase a keyed watermark when they do. Model: `inclusionAI/LLaDA2.1-mini`.
+
+## Local setup (Mac or Linux)
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m pytest
+```
+
+## TACC Lonestar6 (gpu-h100, 2x H100 80GB per node, allocation ASC26098)
+
+```bash
+cd "$WORK/dlmcw/repo"
+# 1. on a vm-small interactive node: idev -A ASC26098 -p vm-small -N 1 -n 1 -t 00:30:00
+bash scripts/tacc/setup_env.sh
+# 2. on a login node (needs internet)
+bash scripts/tacc/download_hf.sh
+# 3. compute node
+sbatch scripts/tacc/env_check.slurm
+```
+
+GPU jobs run one independent process per GPU (`start_worker` / `wait_workers` in `scripts/tacc/tacc_env.sh`).

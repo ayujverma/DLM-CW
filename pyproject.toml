@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dlmcw"
+version = "0.1.0"
+description = "Does token editing in diffusion LMs (LLaDA 2.1) erase watermarks?"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "torch>=2.5",
+    "numpy>=1.26",
+    # LLaDA2.1-mini's remote modeling code imports transformers 4.x internals.
+    "transformers>=4.57,<5",
+    "tokenizers>=0.21",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.27",
+    "accelerate>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
