@@ -3,6 +3,17 @@
 LLaDA 2.1 can go back and edit tokens it has already committed. This repo measures whether those edits
 fix wrong answers, and whether they erase a keyed watermark when they do. Model: `inclusionAI/LLaDA2.1-mini`.
 
+## Code
+
+- `dlmcw.sampler`: LLaDA 2.1's block refinement loop (same as the model's own `generate`, batch size 1), with
+  editing switchable via `editing_threshold=None`, every edit logged, and proposals drawn greedily or by
+  keyed Gumbel-max.
+- `dlmcw.watermark`: the keyed Gumbel-max PRF, HMAC-SHA256(key, position), and its detector. The score
+  sum of -log(1-u) is Gamma(n, 1) without the watermark. `calibrate_threshold` sets an empirical 1% FPR
+  threshold from unwatermarked texts.
+- `dlmcw.llada`: loads LLaDA2.1-mini on cuda, mps or cpu and runs the sampler with the model card's quality
+  settings (threshold 0.7, editing 0.5).
+
 ## Local setup (Mac or Linux)
 
 ```bash
