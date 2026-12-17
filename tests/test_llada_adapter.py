@@ -1,5 +1,7 @@
 """The adapter's glue, checked with a fake model and tokenizer (the real model is the Mac smoke test)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -19,9 +21,9 @@ class FakeTokenizer:
 
 
 class FakeHFModel(TinyBlockModel):
-    def forward(self, x, attention_mask, position_ids):
+    def forward(self, x, attention_mask, position_ids, output_attentions):
         assert attention_mask.dtype == torch.float32  # cast to the model dtype
-        return type("Out", (), {"logits": super().forward(x, attention_mask, position_ids)})()
+        return SimpleNamespace(logits=super().forward(x, attention_mask, position_ids))
 
 
 def devices():

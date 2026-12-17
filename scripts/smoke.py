@@ -1,0 +1,140 @@
+"""End-to-end smoke test of LLaDA2.1-mini on a few GSM8K questions (Mac MPS, or any device).
+
+For each question it runs:
+  reference  the model's own generate (greedy, quality settings, editing on)
+  clean_off  our sampler, greedy, editing off
+  clean_on   our sampler, greedy, editing on   -> must equal `reference` token for token
+  wm_off     watermarked (temperature 1), editing off
+  wm_on      watermarked (temperature 1), editing on
+and reports correctness, edit counts, watermark p-values, and seconds per forward pass.
+
+  python scripts/smoke.py --n 5 --out runs/smoke.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+
+from dlmcw.gsm8k import PROMPT_SUFFIX, is_correct, load_test
+from dlmcw.llada import MODEL_ID, QUALITY, LLaDA21
+from dlmcw.sampler import block_attention_mask
+from dlmcw.watermark import score_tokens
+
+EXPECTED_MASK_ID, EXPECTED_EOS_ID = 156895, 156892
+
+
+def sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def block_causal_check(llada: LLaDA21, prompt: torch.Tensor) -> float:
+    """Max change in the prompt block's logits when only a later block changes (0 if block-causal)."""
+    b = QUALITY["block_length"]
+    n = -(-prompt.shape[1] // b) * b + b
+    x = torch.full((1, n), llada.mask_id, dtype=torch.long, device=llada.device)
+    x[:, : prompt.shape[1]] = prompt
+    attn = block_attention_mask(n // b, b, llada.device)
+    pos = torch.arange(n, device=llada.device)[None]
+    with torch.no_grad():
+        a = llada(x, attn, pos)[0, :b].float()
+        x[:, -b:] = 1000  # change only the last block
+        c = llada(x, attn, pos)[0, :b].float()
+    return (a - c).abs().max().item()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", default=MODEL_ID)
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--dtype", default="auto")
+    ap.add_argument("--n", type=int, default=5)
+    ap.add_argument("--gen-length", type=int, default=512)
+    ap.add_argument("--gsm8k", default="data/gsm8k_test.jsonl")
+    ap.add_argument("--key", default="smoke-key-0")
+    ap.add_argument("--out", default="runs/smoke.json")
+    args = ap.parse_args()
+
+    t0 = time.time()
+    llada = LLaDA21(args.model_dir, device=args.device, dtype=args.dtype)
+    print(f"loaded on {llada.device} ({llada.dtype}) in {time.time() - t0:.0f}s")
+    print(f"mask_id {llada.mask_id} (expect {EXPECTED_MASK_ID}), eos_id {llada.eos_id} (expect {EXPECTED_EOS_ID})")
+    assert llada.mask_id == EXPECTED_MASK_ID and llada.eos_id == EXPECTED_EOS_ID
+
+    key = args.key.encode()
+    vocab = llada.model.config.vocab_size
+    rows = load_test(args.gsm8k)[: args.n]
+    leak = block_causal_check(llada, llada.encode_chat(rows[0]["question"] + PROMPT_SUFFIX))
+    print(f"block-causal check: max prompt-logit change from a later block = {leak:.4g}")
+
+    results = []
+    for i, row in enumerate(rows):
+        question = row["question"] + PROMPT_SUFFIX
+        prompt = llada.encode_chat(question)
+        rec = {"index": i, "gold": row["answer"], "prompt_tokens": prompt.shape[1]}
+
+        sync(llada.device)
+        t = time.time()
+        ref = llada.model.generate(
+            inputs=prompt, temperature=0.0, gen_length=args.gen_length, block_length=QUALITY["block_length"],
+            threshold=QUALITY["threshold"], editing_threshold=QUALITY["editing_threshold"],
+            max_post_steps=QUALITY["max_post_steps"], eos_early_stop=True,
+            eos_id=llada.eos_id, mask_id=llada.mask_id,
+        )[0].tolist()
+        sync(llada.device)
+        ref = ref[: ref.index(llada.eos_id)] if llada.eos_id in ref else ref
+        rec["reference"] = {"seconds": time.time() - t, "correct": is_correct(llada.decode(ref), row["answer"])}
+
+        runs = {
+            "clean_off": dict(editing=False),
+            "clean_on": dict(editing=True),
+            "wm_off": dict(editing=False, temperature=1.0, key=key),
+            "wm_on": dict(editing=True, temperature=1.0, key=key),
+        }
+        gens = {}
+        for name, kw in runs.items():
+            sync(llada.device)
+            t = time.time()
+            gen = gens[name] = llada.generate(question, gen_length=args.gen_length, **kw)
+            sync(llada.device)
+            seconds = time.time() - t
+            text = llada.decode(gen.tokens)
+            det = score_tokens(gen.tokens, key, vocab)
+            rec[name] = {
+                "correct": is_correct(text, row["answer"]),
+                "tokens": len(gen.tokens),
+                "hit_eos": gen.hit_eos,
+                "n_forward": gen.n_forward,
+                "n_edits": len(gen.edits),
+                "p_value": det.p_value,
+                "seconds": seconds,
+                "sec_per_forward": seconds / max(gen.n_forward, 1),
+                "text": text,
+            }
+        rec["clean_on_matches_reference"] = gens["clean_on"].tokens == ref
+        results.append(rec)
+        print(
+            f"[{i}] gold {row['answer']:>6} | ref match {rec['clean_on_matches_reference']} | "
+            + " | ".join(
+                f"{n}: {'ok ' if rec[n]['correct'] else 'BAD'} edits {rec[n]['n_edits']:>3} p {rec[n]['p_value']:.1e}"
+                for n in runs
+            )
+            + f" | {rec['clean_on']['sec_per_forward']:.2f} s/fwd",
+            flush=True,
+        )
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"device": str(llada.device), "block_causal_leak": leak, "results": results}, indent=2))
+    print(f"wrote {out}")
+
+
+if __name__ == "__main__":
+    main()

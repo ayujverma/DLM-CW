@@ -30,8 +30,10 @@ class LLaDA21:
         self.eos_id = self.tokenizer.eos_token_id
 
     def __call__(self, x: torch.Tensor, attention_mask: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
-        mask = attention_mask.to(self.dtype)  # passed as in the reference generate
-        return self.model(x, attention_mask=mask, position_ids=position_ids).logits
+        # Same call as the model's own generate, including output_attentions=True, which selects the
+        # same attention code path. The smoke test checks that our greedy output matches it token for token.
+        mask = attention_mask.to(self.dtype)
+        return self.model(x, attention_mask=mask, position_ids=position_ids, output_attentions=True).logits
 
     def encode_chat(self, user_message: str) -> torch.Tensor:
         ids = self.tokenizer.apply_chat_template(
