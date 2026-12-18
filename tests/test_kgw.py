@@ -68,7 +68,38 @@ def test_kgw_generation_is_detected(tiny_model, prompt, editing_threshold):
                      0.25).p_value > 1e-4
 
 
-@pytest.mark.parametrize("bad", [dict(temperature=1.0, key=b"g"), dict(kgw_gamma=0.0), dict(kgw_delta=math.inf)])
+def test_kgw_biases_only_fallback_commits():
+    """Slot 0 is certain. Slot 1 is 75/25 (a threshold commit) or 60/40 (a fallback commit) between tokens 1, 2."""
+    vocab, mask_id, eos_id, delta = 8, 6, 7, 2.0
+
+    def model_for(q):
+        def model(x, attention_mask, position_ids):
+            logits = torch.full((1, x.shape[1], vocab), -30.0)
+            logits[0, 2, 0] = 0.0
+            logits[0, 3, 1], logits[0, 3, 2] = torch.tensor(q).log()
+            return logits
+        return model
+
+    flipped = 0
+    for i in range(200):
+        key = f"k{i}".encode()
+        kw = dict(mask_id=mask_id, eos_id=eos_id, gen_length=2, block_length=2, kgw_key=key, kgw_delta=delta)
+        confident = generate(model_for([0.75, 0.25]), torch.tensor([[3, 4]]), editing_threshold=None, **kw)
+        assert confident.tokens == [0, 1]  # greedy, whatever is green
+        unsure = generate(model_for([0.6, 0.4]), torch.tensor([[3, 4]]), editing_threshold=None, **kw)
+        green = green_lists(key, [1], vocab, 0.25)[0]
+        expected = 2 if green[2] and not green[1] else 1  # 0.4 * e^2 beats 0.6, but not 0.6 * e^2
+        assert unsure.tokens == [0, expected]
+        flipped += expected == 2
+        # Edits are the model's own greedy ones: token 1 has p 0.6 > 0.5, so a green 2 is edited back.
+        edited = generate(model_for([0.6, 0.4]), torch.tensor([[3, 4]]), editing_threshold=0.5, **kw)
+        assert edited.tokens == [0, 1]
+        assert [(e.position, e.old, e.new) for e in edited.edits] == ([(1, 2, 1)] if expected == 2 else [])
+    assert 20 < flipped < 60  # about 0.25 * 0.75 of keys
+
+
+@pytest.mark.parametrize("bad", [dict(temperature=1.0, key=b"g"), dict(temperature=1.0, seed=0),
+                                 dict(kgw_gamma=0.0), dict(kgw_delta=math.inf)])
 def test_invalid_kgw_arguments_are_rejected(tiny_model, prompt, bad):
     with pytest.raises(ValueError):
         run(tiny_model, prompt, kgw_key=KEY, **bad)

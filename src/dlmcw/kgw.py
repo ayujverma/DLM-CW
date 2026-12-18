@@ -3,8 +3,8 @@
 Kirchenbauer et al. (2023) add `delta` to the logits of a "green" fraction `gamma` of the vocabulary and
 detect by counting green tokens. Autoregressive KGW picks the green list from the previous token; a
 diffusion LM fills positions out of order, so here the list depends only on the position, like the
-Gumbel watermark in `dlmcw.watermark` (with a separate PRF domain). LLaDA's own decoding, greedy or not,
-runs unchanged on the biased logits, so commits and edits both see the watermark.
+Gumbel watermark in `dlmcw.watermark` (with a separate PRF domain). The sampler applies the bias only
+where greedy decoding has a real choice, the fallback commits; see `dlmcw.sampler`.
 
 Detection: if the tokens do not depend on the key, each is green with probability gamma, so the green
 count is Binomial(n, gamma) and p = P(X >= greens). As with the Gumbel detector, for one fixed key texts

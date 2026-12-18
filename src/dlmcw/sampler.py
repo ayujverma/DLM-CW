@@ -23,8 +23,11 @@ Proposals are drawn in one of three ways:
     lets the key shield its own tokens from edits. Gating on the top probability but writing the keyed
     token at threshold commits writes a non-top token at up to 30% of confident positions, EOS slots
     included, and derailed answers.
-Greedy or native decoding can also run on logits with the green-list (KGW) bias, `kgw_key`, see
-`dlmcw.kgw`; nothing else changes, so commits and edits see the bias.
+Greedy decoding can instead carry the green-list (KGW) watermark, `kgw_key`, see `dlmcw.kgw`. As with
+the Gumbel key, every decision stays greedy and only the token of a fallback commit is watermarked: the
+argmax of the logits plus kgw_delta on that position's green tokens. Adding the bias before every
+decision failed on the real model: it inflates the confidence of uncertain green tokens past the
+threshold, so neighbouring slots commit them in the same step ("ducks ducks", "eats eats").
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -128,9 +131,8 @@ def generate(
     """Generate from a (1, prompt_len) prompt. `editing_threshold=None` turns editing off.
 
     temperature 0 is greedy; temperature > 0 needs exactly one of `key` (keyed Gumbel noise, fixed per
-    position) or `seed` (fresh multinomial noise every step). `kgw_key` adds the green-list watermark
-    (`dlmcw.kgw`): +kgw_delta on each position's green tokens before any decision, with any temperature
-    except keyed Gumbel.
+    position) or `seed` (fresh multinomial noise every step). `kgw_key` (greedy only) picks fallback
+    tokens with +kgw_delta on each position's green tokens (`dlmcw.kgw`).
     """
     if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
         raise ValueError(f"prompt_ids must have shape (1, n), got {tuple(prompt_ids.shape)}")
@@ -148,8 +150,8 @@ def generate(
         raise ValueError("greedy decoding (temperature 0) takes neither a key nor a seed")
     if temperature > 0 and (key is None) == (seed is None):
         raise ValueError("temperature > 0 needs exactly one of key (keyed Gumbel) or seed (multinomial)")
-    if kgw_key is not None and (key is not None or not math.isfinite(kgw_delta) or not 0 < kgw_gamma < 1):
-        raise ValueError("kgw_key needs a finite kgw_delta, 0 < kgw_gamma < 1, and no Gumbel key")
+    if kgw_key is not None and (temperature != 0 or not math.isfinite(kgw_delta) or not 0 < kgw_gamma < 1):
+        raise ValueError("kgw_key needs greedy decoding, a finite kgw_delta and 0 < kgw_gamma < 1")
 
     device = prompt_ids.device
     n_prompt = prompt_ids.shape[1]
@@ -181,10 +183,8 @@ def generate(
 
             logits = model(cur, attn[:, :, :end, :end], position_ids[:, :end])[0, start:end]
             n_forward += 1
-            if kgw_key is not None:
-                if green is None:
-                    green = green_lists(kgw_key, gen_pos, logits.shape[-1], kgw_gamma).to(device)
-                logits = logits + (kgw_delta * green).to(logits.dtype)
+            if kgw_key is not None and green is None:
+                green = green_lists(kgw_key, gen_pos, logits.shape[-1], kgw_gamma).to(device)
             logits = logits.index_fill(-1, torch.tensor([mask_id], device=device), -torch.inf)
             if key is not None and noise is None:
                 noise = gumbel_noise(key, gen_pos, logits.shape[-1]).to(device)
@@ -203,6 +203,9 @@ def generate(
                     commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
                     if noise is not None:
                         write = torch.where(commit, tok, write)
+                    if green is not None:
+                        biased = logits + (kgw_delta * green).to(logits.dtype)
+                        write = torch.where(commit, biased.argmax(dim=-1), write)
 
             edit = torch.zeros_like(active)
             if editing_threshold is not None:
