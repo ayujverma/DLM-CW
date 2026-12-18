@@ -87,6 +87,7 @@ def run(args: argparse.Namespace) -> None:
                     "hit_eos": gen.hit_eos,
                     "n_forward": gen.n_forward,
                     "n_visible_edits": len(gen.visible_edits),
+                    "repeats": gen.repeats,
                     # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
                     "edits": [list(astuple(e)) for e in gen.edits],
                     "p_value": score_tokens(gen.tokens, key, vocab).p_value,
@@ -105,15 +106,15 @@ def summarize(paths: list[str]) -> None:
     for p in paths:
         for r in map(json.loads, Path(p).read_text().splitlines()):
             by_cond[r["condition"]].append(r)
-    print("| condition | n | accuracy | 95% CI | no EOS | visible edits | mean fwd | p<0.01 | s/question |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| condition | n | accuracy | 95% CI | no EOS | visible edits | repeats | mean fwd | p<0.01 | s/question |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for cond, rs in by_cond.items():
         n = len(rs)
         acc = sum(r["correct"] for r in rs) / n
         half = 1.96 * math.sqrt(acc * (1 - acc) / n)
         print(
             f"| {cond} | {n} | {100 * acc:.2f} | ±{100 * half:.2f} | {sum(not r['hit_eos'] for r in rs)} | "
-            f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
+            f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['repeats'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
             f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r['seconds'] for r in rs) / n:.1f} |"
         )
 
