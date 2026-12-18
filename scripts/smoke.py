@@ -7,7 +7,8 @@ For each question it runs:
   clean_on   our sampler, greedy, editing on
   wm_off     watermarked (temperature 1), editing off
   wm_on      watermarked (temperature 1), editing on
-and reports correctness, edit counts, watermark p-values, and seconds per forward pass.
+and reports correctness, edit counts (visible in the answer / all), watermark p-values, and seconds per
+forward pass.
 
   python scripts/smoke.py --n 5 --out runs/smoke.json
 """
@@ -117,6 +118,7 @@ def main() -> None:
                 "hit_eos": gen.hit_eos,
                 "n_forward": gen.n_forward,
                 "n_edits": len(gen.edits),
+                "n_visible_edits": len(gen.visible_edits),
                 "p_value": det.p_value,
                 "seconds": seconds,
                 "sec_per_forward": seconds / max(gen.n_forward, 1),
@@ -127,7 +129,7 @@ def main() -> None:
         print(
             f"[{i}] gold {row['answer']:>6} | ref {'ok ' if rec['reference']['correct'] else 'BAD'} match {rec['hf_mask_matches_reference']} | "
             + " | ".join(
-                f"{n}: {'ok ' if rec[n]['correct'] else 'BAD'} edits {rec[n]['n_edits']:>3} p {rec[n]['p_value']:.1e}"
+                f"{n}: {'ok ' if rec[n]['correct'] else 'BAD'} edits {rec[n]['n_visible_edits']:>3}/{rec[n]['n_edits']:<3} p {rec[n]['p_value']:.1e}"
                 for n in runs
             )
             + f" | {rec['clean_on']['sec_per_forward']:.2f} s/fwd",
