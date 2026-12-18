@@ -9,6 +9,8 @@ Conditions (each with editing off and on; "on" is the model card's quality mode)
   native_off / native_on  T=1, fresh multinomial noise every step (seeded), as the model's own sampler
   ctrl_off / ctrl_on      T=1, keyed Gumbel noise fixed per position, with a control key never detected
   wm_off / wm_on          T=1, keyed Gumbel noise with the detection key
+  kgw_off / kgw_on        greedy on logits with the green-list (KGW) bias of the detection key
+  kgwctrl_off / kgwctrl_on  the same with the control key
   clean_on_hfmask  as clean_on, but with the 0/1 mask the model's own generate passes (earlier blocks
                    can see the current one); for comparison with numbers produced by that generate
 
@@ -30,6 +32,7 @@ from dataclasses import astuple
 from pathlib import Path
 
 from dlmcw import code, gsm8k
+from dlmcw.kgw import kgw_score
 from dlmcw.llada import MODEL_ID, LLaDA21
 from dlmcw.quality import repeated_words
 from dlmcw.watermark import score_tokens
@@ -45,6 +48,10 @@ CONDITIONS = {
     "ctrl_on": dict(editing=True, temperature=1.0, key="control"),
     "wm_off": dict(editing=False, temperature=1.0, key="detect"),
     "wm_on": dict(editing=True, temperature=1.0, key="detect"),
+    "kgw_off": dict(editing=False, kgw_key="detect"),
+    "kgw_on": dict(editing=True, kgw_key="detect"),
+    "kgwctrl_off": dict(editing=False, kgw_key="control"),
+    "kgwctrl_on": dict(editing=True, kgw_key="control"),
     "clean_on_hfmask": dict(editing=True, hf_mask=True),
 }
 
@@ -96,6 +103,8 @@ def run(args: argparse.Namespace) -> None:
                 kw = dict(CONDITIONS[cond])
                 if "key" in kw:
                     kw["key"] = keys[kw["key"]]
+                if "kgw_key" in kw:
+                    kw.update(kgw_key=keys[kw["kgw_key"]], kgw_delta=args.kgw_delta, kgw_gamma=args.kgw_gamma)
                 if "seed" in kw:
                     kw["seed"] = args.seed * 100003 + i  # a different native draw for every problem
                 t = time.time()
@@ -115,6 +124,7 @@ def run(args: argparse.Namespace) -> None:
                     # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
                     "edits": [list(astuple(e)) for e in gen.edits],
                     "p_value": score_tokens(gen.tokens, key, vocab).p_value,
+                    "kgw_p": kgw_score(gen.tokens, key, vocab, args.kgw_gamma).p_value,
                     "seconds": seconds,
                     "tokens": gen.tokens,
                     "text": text,
@@ -130,8 +140,9 @@ def summarize(paths: list[str]) -> None:
     for p in paths:
         for r in map(json.loads, Path(p).read_text().splitlines()):
             by_cond[r["condition"]].append(r)
-    print("| condition | n | accuracy | 95% CI | base | no EOS | visible edits | repeats | mean fwd | p<0.01 | s/problem |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| condition | n | accuracy | 95% CI | base | no EOS | visible edits | repeats | mean fwd | "
+          "Gumbel p<0.01 | KGW p<0.01 | s/problem |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for cond, rs in by_cond.items():
         n = len(rs)
         acc = sum(r["correct"] for r in rs) / n
@@ -140,7 +151,8 @@ def summarize(paths: list[str]) -> None:
         print(
             f"| {cond} | {n} | {100 * acc:.2f} | ±{100 * half:.2f} | {base} | {sum(not r['hit_eos'] for r in rs)} | "
             f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['repeats'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
-            f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r['seconds'] for r in rs) / n:.1f} |"
+            f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r.get('kgw_p', 1) < 0.01 for r in rs) / n:.3f} | "
+            f"{sum(r['seconds'] for r in rs) / n:.1f} |"
         )
 
 
@@ -153,8 +165,11 @@ def main() -> None:
     ap.add_argument("--task", choices=["gsm8k", "humaneval", "mbpp"], default="gsm8k")
     ap.add_argument("--data", help="task data file; downloaded there if missing (default: data/<official name>)")
     ap.add_argument("--conditions", default="clean_on,clean_off")
-    ap.add_argument("--key", default="wm-key-0", help="detection key; p_value is always scored with it")
+    ap.add_argument("--key", default="wm-key-0",
+                    help="detection key; p_value (Gumbel) and kgw_p (green list) are always scored with it")
     ap.add_argument("--control-key", default="control-key-0")
+    ap.add_argument("--kgw-delta", type=float, default=2.0, help="green-list logit bias")
+    ap.add_argument("--kgw-gamma", type=float, default=0.25, help="green fraction of the vocabulary")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gen-length", type=int, default=2048)
     ap.add_argument("--shard", type=int, default=0)
