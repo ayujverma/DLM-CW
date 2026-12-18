@@ -1,13 +1,15 @@
 """Keyed Gumbel-max watermark for diffusion LMs, keyed on (key, position) only.
 
 Each generated position j gets a fixed vector of uniforms u_j = PRF(key, j) over the vocabulary.
-Sampling picks argmax_v(log p(v) + G_j[v]) with Gumbel noise G_j = -log(-log u_j), an exact sample
-from p. Because the noise depends only on the position, not on neighbouring tokens, it is the
-same at every refinement step, which suits a model that fills and edits positions out of order.
+Sampling picks argmax_v(log p(v) + G_j[v]) with Gumbel noise G_j = -log(-log u_j). For a single draw
+this is an exact sample from p (up to float rounding). The noise depends only on the position, so the
+sampler reuses it at every refinement step; the resulting process is not the same as native sampling,
+which draws fresh noise each step.
 
-Detection: each token contributes s_j = -log(1 - u_j[token_j]). Without the watermark the u's
-are independent Uniform(0,1), so S = sum s_j ~ Gamma(n, 1) and p = P(Gamma(n, 1) >= S).
-The PRF runs on the CPU, so samples and scores are identical on cuda, mps and cpu.
+Detection: each token contributes s_j = -log(1 - u_j[token_j]). If the tokens do not depend on the key,
+the u's are independent Uniform(0,1), so S = sum s_j ~ Gamma(n, 1) and p = P(Gamma(n, 1) >= S).
+The PRF runs on the CPU, so the uniforms (and hence scores of given tokens) are identical on every
+device. Generated tokens can still differ across devices because model numerics differ.
 """
 
 from __future__ import annotations
@@ -24,11 +26,13 @@ _EPS = 1e-12
 
 def position_uniforms(key: bytes, position: int, vocab_size: int) -> torch.Tensor:
     """Uniforms in (0, 1) for every vocab entry at one position, from HMAC-SHA256(key, position)."""
-    if position < 0:
-        raise ValueError(f"position must be >= 0, got {position}")
+    if not key:
+        raise ValueError("empty watermark key")
+    if position < 0 or vocab_size <= 0:
+        raise ValueError(f"need position >= 0 and vocab_size > 0, got {position}, {vocab_size}")
     digest = hmac.new(key, position.to_bytes(8, "big"), hashlib.sha256).digest()
     gen = torch.Generator(device="cpu").manual_seed(int.from_bytes(digest[:8], "big"))
-    u = torch.rand(vocab_size, generator=gen, dtype=torch.float64)
+    u = torch.rand(vocab_size, generator=gen, dtype=torch.float64, device="cpu")
     return u.clamp_(_EPS, 1.0 - _EPS)
 
 
@@ -45,26 +49,61 @@ class Detection:
     p_value: float  # P(Gamma(n, 1) >= S); 1.0 when there are no tokens
 
 
+def score_many(texts: list[list[int]], key: bytes, vocab_size: int) -> list[Detection]:
+    """Score many token lists with one key; texts[i][j] is the token at generated position j.
+
+    Each position's uniforms are drawn once and shared across texts.
+    """
+    for tokens in texts:
+        if any(not 0 <= t < vocab_size for t in tokens):
+            raise ValueError("token id outside the vocabulary")
+    scores = [0.0] * len(texts)
+    for j in range(max(map(len, texts), default=0)):
+        u = position_uniforms(key, j, vocab_size)
+        for i, tokens in enumerate(texts):
+            if j < len(tokens):
+                scores[i] += -math.log1p(-u[tokens[j]].item())
+    out = []
+    for tokens, s in zip(texts, scores):
+        n = len(tokens)
+        if n == 0:
+            out.append(Detection(0, 0.0, 1.0))
+            continue
+        p = torch.special.gammaincc(
+            torch.tensor(float(n), dtype=torch.float64, device="cpu"),
+            torch.tensor(s, dtype=torch.float64, device="cpu"),
+        )
+        out.append(Detection(n, s, float(p)))
+    return out
+
+
 def score_tokens(tokens: list[int], key: bytes, vocab_size: int) -> Detection:
-    """Score generated tokens; tokens[j] is the token at generated position j."""
-    s = 0.0
-    for j, tok in enumerate(tokens):
-        u = position_uniforms(key, j, vocab_size)[tok].item()
-        s += -math.log1p(-u)
-    n = len(tokens)
-    if n == 0:
-        return Detection(0, 0.0, 1.0)
-    p = torch.special.gammaincc(torch.tensor(float(n), dtype=torch.float64), torch.tensor(s, dtype=torch.float64))
-    return Detection(n, s, float(p))
+    """Score one generated token list."""
+    return score_many([tokens], key, vocab_size)[0]
+
+
+def edit_score_delta(position: int, old: int, new: int, key: bytes, vocab_size: int) -> float:
+    """Change in S when the token at `position` goes from `old` to `new` (> 0 strengthens the watermark).
+
+    Only meaningful for positions that end up in the scored text; EOS and length changes are separate.
+    """
+    u = position_uniforms(key, position, vocab_size)
+    return math.log1p(-u[old].item()) - math.log1p(-u[new].item())
 
 
 def calibrate_threshold(null_p_values: list[float], fpr: float = 0.01) -> float:
-    """Empirical p-value threshold from unwatermarked texts scored with one key.
+    """Empirical p-value threshold from unwatermarked texts scored with one key; flag a text when p < threshold.
 
-    Flag a text when p < threshold. At most floor(fpr * N) of the null texts are flagged.
+    Uses the k-th smallest null p-value with k = floor(fpr * (n + 1)), so for continuous, exchangeable
+    null p-values the expected false positive rate on a new text is k / (n + 1) <= fpr. (Using
+    index floor(fpr * n) instead would give about 2% at n = 100.) Check the realised FPR on held-out texts.
     """
+    if not 0 < fpr < 1:
+        raise ValueError(f"fpr must be in (0, 1), got {fpr}")
+    if any(not math.isfinite(p) or not 0 <= p <= 1 for p in null_p_values):
+        raise ValueError("null p-values must be finite and in [0, 1]")
     n = len(null_p_values)
-    if n < math.ceil(1 / fpr):
-        raise ValueError(f"need at least {math.ceil(1 / fpr)} null texts for fpr={fpr}, got {n}")
-    ordered = sorted(null_p_values)
-    return ordered[math.floor(fpr * n)]
+    k = math.floor(fpr * (n + 1))
+    if k == 0:
+        raise ValueError(f"need at least {math.ceil(1 / fpr) - 1} null texts for fpr={fpr}, got {n}")
+    return sorted(null_p_values)[k - 1]
