@@ -3,6 +3,8 @@
 Conditions:
   clean_off  greedy, editing off          clean_on  greedy, editing on (model card quality mode)
   wm_off     watermarked T=1, editing off  wm_on     watermarked T=1, editing on
+  clean_on_hfmask  as clean_on, but with the 0/1 mask the model's own generate passes (earlier blocks
+                   can see the current one); for comparison with numbers produced by that generate
 
 Shard with --shard/--num-shards to run one process per GPU. Reruns skip rows already in --out.
 
@@ -28,6 +30,7 @@ CONDITIONS = {
     "clean_on": dict(editing=True),
     "wm_off": dict(editing=False, temperature=1.0),
     "wm_on": dict(editing=True, temperature=1.0),
+    "clean_on_hfmask": dict(editing=True, hf_mask=True),
 }
 
 
