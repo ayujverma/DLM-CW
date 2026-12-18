@@ -13,8 +13,12 @@ Proposals are drawn in one of three ways:
   * temperature 0: greedy, with the same ops as the reference.
   * temperature > 0 with `seed`: a fresh multinomial draw every step, like the reference (but a separate RNG).
   * temperature > 0 with `key`: Gumbel-max with noise fixed per (key, position), see `dlmcw.watermark`.
-    Each proposal is a sample from the model's distribution, but the same noise is reused at every step,
-    which is a deliberate departure from native sampling. A key never used for detection is the control.
+    The same noise is reused at every step, so which positions to commit is decided from the noise-free
+    top probability, not from the keyed token's own probability. A position's noise then only picks its
+    token at the step it is committed, and that token is an exact sample from the model's distribution
+    at that step. (Gating on the keyed token's probability, as native sampling does, holds back every
+    position whose fixed noise favours an unlikely token until the single-commit fallback forces it in,
+    which garbles text with repeated neighbouring words.) A key never used for detection is the control.
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -57,15 +61,6 @@ class Generation:
     def visible_edits(self) -> list[Edit]:
         """Edits at positions that are in the returned answer (EOS position excluded)."""
         return [e for e in self.edits if 0 <= e.position < len(self.tokens)]
-
-    @property
-    def repeats(self) -> int:
-        """Positions that start an immediate repeat of the preceding 1-4 tokens ("TotalTotal", "= = =").
-
-        A cheap garbling signal that a number-only grader misses; some repeats are legitimate.
-        """
-        t = self.tokens
-        return sum(any(i >= n and t[i - n : i] == t[i : i + n] for n in range(1, 5)) for i in range(len(t)))
 
 
 def block_attention_mask(num_blocks: int, block_length: int, device: torch.device) -> torch.Tensor:
@@ -177,13 +172,15 @@ def generate(
                 noise = gumbel_noise(key, gen_pos, logits.shape[-1]).to(device)
             tok, prob, probs = propose(logits, temperature, noise, rng)
 
+            # Keyed: commit by the noise-free top probability (see the module docstring).
+            confidence = probs.max(dim=-1).values if noise is not None else prob
             commit = torch.zeros_like(active)
             if active.any():
-                confident = active & (prob > threshold)
+                confident = active & (confidence > threshold)
                 if confident.any():
                     commit = confident
                 else:  # topk, not argmax, to break ties the way the reference does
-                    commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
+                    commit[torch.topk(torch.where(active, confidence, -torch.inf), k=1).indices] = True
 
             edit = torch.zeros_like(active)
             if editing_threshold is not None:

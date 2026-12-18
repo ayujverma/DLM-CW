@@ -121,10 +121,43 @@ def test_eos_stops_generation(tiny_model, prompt):
     assert out.n_forward == 1  # one confident pass fills the first block with EOS
 
 
-def test_repeats_counts_immediate_repetitions():
-    from dlmcw.sampler import Generation
+def test_keyed_commit_order_does_not_depend_on_the_key(tiny_model, prompt):
+    def masks_seen(key):
+        seen = []
 
-    assert Generation([1, 2, 3, 4], False, 0).repeats == 0
-    assert Generation([5, 5], False, 0).repeats == 1  # "TotalTotal"
-    assert Generation([7, 8, 7, 8, 9], False, 0).repeats == 1  # "every morning every morning"
-    assert Generation([3, 3, 3], False, 0).repeats == 2  # "= = ="
+        def recording_model(x, attention_mask, position_ids):
+            seen.append((x[0] == MASK_ID).clone())
+            return tiny_model(x, attention_mask, position_ids)
+
+        run(recording_model, prompt, temperature=1.0, key=key, editing_threshold=None, gen_length=16)
+        return seen
+
+    # Before any keyed token is fed back, the positions chosen for the first commit are the same for every key.
+    first = [masks_seen(k)[1] for k in (b"a", b"b", b"c", b"d")]
+    assert all(torch.equal(first[0], m) for m in first[1:])
+
+
+def test_keyed_token_is_an_exact_sample_when_committed():
+    """Slot 1 is 75/25 between tokens 1 and 2 while slot 0 is masked, and 90/10 once slot 0 is filled.
+
+    Both slots clear the 0.7 threshold on the first pass, so slot 1 must be a 75/25 draw. Gating on the
+    keyed token's own probability would hold back the 25% whose noise picks token 2 and re-decide them
+    under the 90/10 distribution with the same noise, giving token 2 only 10% of the time.
+    """
+    vocab, mask_id, eos_id = 8, 6, 7
+
+    def two_slot_model(x, attention_mask, position_ids):
+        logits = torch.full((1, x.shape[1], vocab), -30.0)
+        logits[0, 2, 0] = 0.0  # slot 0: token 0, p ~ 1
+        q = [0.75, 0.25] if x[0, 2] == mask_id else [0.9, 0.1]
+        logits[0, 3, 1], logits[0, 3, 2] = torch.tensor(q).log()
+        return logits
+
+    n = 4000
+    twos = 0
+    for i in range(n):
+        out = generate(two_slot_model, torch.tensor([[3, 4]]), mask_id=mask_id, eos_id=eos_id, gen_length=2,
+                       block_length=2, editing_threshold=None, temperature=1.0, key=f"k{i}".encode())
+        assert out.tokens[0] == 0 and out.n_forward == 1
+        twos += out.tokens[1] == 2
+    assert abs(twos / n - 0.25) < 4 * (0.25 * 0.75 / n) ** 0.5

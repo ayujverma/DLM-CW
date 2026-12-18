@@ -8,7 +8,7 @@ For each question it runs:
   native_*   temperature 1, fresh multinomial noise every step (seeded), editing off / on
   ctrl_*     temperature 1, keyed Gumbel noise with a control key, editing off / on
   wm_*       temperature 1, keyed Gumbel noise with the detection key, editing off / on
-and reports correctness, edit counts (visible in the answer / all), immediate repeats (garbling),
+and reports correctness, edit counts (visible in the answer / all), repeated words (garbling),
 watermark p-values with the detection key, and seconds per forward pass. The JSON keeps token ids and
 every edit's probabilities and entropy for offline analysis.
 
@@ -27,6 +27,7 @@ import torch
 
 from dlmcw.gsm8k import PROMPT_SUFFIX, is_correct, load_test
 from dlmcw.llada import MODEL_ID, QUALITY, LLaDA21
+from dlmcw.quality import repeated_words
 from dlmcw.sampler import block_attention_mask
 from dlmcw.watermark import score_tokens
 
@@ -142,7 +143,7 @@ def main() -> None:
                 "n_forward": gen.n_forward,
                 "n_edits": len(gen.edits),
                 "n_visible_edits": len(gen.visible_edits),
-                "repeats": gen.repeats,
+                "repeats": repeated_words(text),
                 "p_value": det.p_value,
                 "seconds": seconds,
                 "sec_per_forward": seconds / max(gen.n_forward, 1),
