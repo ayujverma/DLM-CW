@@ -1,9 +1,10 @@
 """End-to-end smoke test of LLaDA2.1-mini on a few GSM8K questions (Mac MPS, or any device).
 
 For each question it runs:
-  reference  the model's own generate (greedy, quality settings, editing on)
-  clean_off  our sampler, greedy, editing off
-  clean_on   our sampler, greedy, editing on   -> must equal `reference` token for token
+  reference  the model's own generate (greedy, quality settings, editing on, its 0/1 mask)
+  hf_mask    our sampler, greedy, editing on, same 0/1 mask   -> must equal `reference` token for token
+  clean_off  our sampler, greedy, editing off  (these four use a real block-causal mask)
+  clean_on   our sampler, greedy, editing on
   wm_off     watermarked (temperature 1), editing off
   wm_on      watermarked (temperature 1), editing on
 and reports correctness, edit counts, watermark p-values, and seconds per forward pass.
@@ -35,7 +36,7 @@ def sync(device: torch.device) -> None:
         torch.mps.synchronize()
 
 
-def block_causal_check(llada: LLaDA21, prompt: torch.Tensor) -> float:
+def block_causal_check(llada: LLaDA21, prompt: torch.Tensor, hf_mask: bool) -> float:
     """Max change in the prompt block's logits when only a later block changes (0 if block-causal)."""
     b = QUALITY["block_length"]
     n = -(-prompt.shape[1] // b) * b + b
@@ -44,9 +45,9 @@ def block_causal_check(llada: LLaDA21, prompt: torch.Tensor) -> float:
     attn = block_attention_mask(n // b, b, llada.device)
     pos = torch.arange(n, device=llada.device)[None]
     with torch.no_grad():
-        a = llada(x, attn, pos)[0, :b].float()
+        a = llada.forward(x, attn, pos, hf_mask=hf_mask)[0, :b].float()
         x[:, -b:] = 1000  # change only the last block
-        c = llada(x, attn, pos)[0, :b].float()
+        c = llada.forward(x, attn, pos, hf_mask=hf_mask)[0, :b].float()
     return (a - c).abs().max().item()
 
 
@@ -71,8 +72,10 @@ def main() -> None:
     key = args.key.encode()
     vocab = llada.model.config.vocab_size
     rows = load_test(args.gsm8k)[: args.n]
-    leak = block_causal_check(llada, llada.encode_chat(rows[0]["question"] + PROMPT_SUFFIX))
-    print(f"block-causal check: max prompt-logit change from a later block = {leak:.4g}")
+    first = llada.encode_chat(rows[0]["question"] + PROMPT_SUFFIX)
+    leak = {name: block_causal_check(llada, first, hf_mask) for name, hf_mask in [("ours", False), ("hf", True)]}
+    print(f"block-causal check, max prompt-logit change from a later block (0 = enforced): "
+          f"our mask {leak['ours']:.4g}, HF generate's mask {leak['hf']:.4g}")
 
     results = []
     for i, row in enumerate(rows):
@@ -93,6 +96,7 @@ def main() -> None:
         rec["reference"] = {"seconds": time.time() - t, "correct": is_correct(llada.decode(ref), row["answer"])}
 
         runs = {
+            "hf_mask": dict(editing=True, hf_mask=True),
             "clean_off": dict(editing=False),
             "clean_on": dict(editing=True),
             "wm_off": dict(editing=False, temperature=1.0, key=key),
@@ -118,10 +122,10 @@ def main() -> None:
                 "sec_per_forward": seconds / max(gen.n_forward, 1),
                 "text": text,
             }
-        rec["clean_on_matches_reference"] = gens["clean_on"].tokens == ref
+        rec["hf_mask_matches_reference"] = gens["hf_mask"].tokens == ref
         results.append(rec)
         print(
-            f"[{i}] gold {row['answer']:>6} | ref match {rec['clean_on_matches_reference']} | "
+            f"[{i}] gold {row['answer']:>6} | ref {'ok ' if rec['reference']['correct'] else 'BAD'} match {rec['hf_mask_matches_reference']} | "
             + " | ".join(
                 f"{n}: {'ok ' if rec[n]['correct'] else 'BAD'} edits {rec[n]['n_edits']:>3} p {rec[n]['p_value']:.1e}"
                 for n in runs
