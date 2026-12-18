@@ -11,8 +11,8 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "torch>=2.5",
     "numpy>=1.26",
-    # LLaDA2.1-mini's remote modeling code imports transformers 4.x internals.
-    "transformers>=4.57,<5",
+    # LLaDA2.1-mini's remote code (snapshot 20e64e2) imports transformers.masking_utils.create_bidirectional_mask.
+    "transformers>=5,<6",
     "tokenizers>=0.21",
     "safetensors>=0.4",
     "huggingface_hub>=0.27",
