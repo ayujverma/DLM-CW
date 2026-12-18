@@ -8,6 +8,10 @@ which draws fresh noise each step.
 
 Detection: each token contributes s_j = -log(1 - u_j[token_j]). If the tokens do not depend on the key,
 the u's are independent Uniform(0,1), so S = sum s_j ~ Gamma(n, 1) and p = P(Gamma(n, 1) >= S).
+That holds over the randomness of the key. For one fixed key, texts that share tokens at the same
+positions share the same u's, so their p-values are correlated and the realised false positive rate
+across texts can be far from nominal (on the tiny test model, 0% to 27% at a nominal 5%, depending on
+the key). Calibrate per key on unwatermarked texts with `calibrate_threshold`, over several keys.
 The PRF runs on the CPU, so the uniforms (and hence scores of given tokens) are identical on every
 device. Generated tokens can still differ across devices because model numerics differ.
 """
