@@ -91,3 +91,24 @@ def test_default_mask_is_additive_block_causal():
     assert llada.model.last_mask[0, 0, 1].tolist() == [0.0, 0.0]
     llada.forward(torch.zeros(1, 2, dtype=torch.long), mask01, torch.arange(2)[None], hf_mask=True)
     assert torch.equal(llada.model.last_mask, mask01)  # Hugging Face generate passes 0/1 unchanged
+
+
+def test_loads_without_hub_kernels(monkeypatch):
+    """transformers 5 fetches CUDA layer kernels from the Hub unless told not to; offline on TACC that crashes."""
+    import transformers
+
+    seen = {}
+
+    class Tokenizer(FakeTokenizer):
+        def convert_tokens_to_ids(self, token):
+            return MASK_ID
+
+    def load_model(*args, **kwargs):
+        seen.update(kwargs)
+        return FakeHFModel()
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", load_model)
+    llada = LLaDA21("unused", device="cpu")
+    assert seen["use_kernels"] is False
+    assert (llada.mask_id, llada.eos_id) == (MASK_ID, EOS_ID)

@@ -11,16 +11,20 @@ fix wrong answers, and whether they erase a keyed watermark when they do. Model:
 - `dlmcw.watermark`: the keyed Gumbel-max PRF, HMAC-SHA256(key, position), and its detector. The score
   sum of -log(1-u) is Gamma(n, 1) without the watermark. `calibrate_threshold` sets an empirical 1% FPR
   threshold from unwatermarked texts.
-- `dlmcw.kgw`: the green-list (KGW) watermark, keyed on (key, position): `kgw_key` adds `kgw_delta` to a
-  fraction `kgw_gamma` of each position's vocabulary before every decoding decision, and `kgw_score`
-  gives the green count's binomial p-value.
+- `dlmcw.kgw`: green-list (KGW) watermarks, keyed on the position or, as in Gloaguen et al. 2025, on the
+  previous token in expectation over the context (`kgw_scheme="prev"`), with binomial detectors.
+- Watermark scope (`watermark_scope`): `"all"` applies the watermark to every decoding decision, as the
+  published diffusion-LM watermarks do; `"fallback"` keeps every decision greedy and only watermarks the
+  tokens LLaDA commits when no position is confident. `threshold=1.0` decodes one token per step, the
+  setting those papers used. See the `dlmcw.sampler` docstring for why both exist.
 - `dlmcw.llada`: loads LLaDA2.1-mini on cuda, mps or cpu with a real block-causal mask (the model's own
   `generate` passes a 0/1 mask that attention adds rather than applies; `hf_mask=True` reproduces it), and
   runs the sampler with the model card's quality
   settings (threshold 0.7, editing 0.5).
 - `dlmcw.gsm8k`, `dlmcw.code`: GSM8K answer checking, and HumanEval+ / MBPP+ (EvalPlus) grading by running
   the answer against the canonical solution on every test input in a separate, time-limited process.
-- `scripts/evaluate.py --task {gsm8k,humaneval,mbpp}`: one JSON line per (problem, condition), resumable;
+- `dlmcw.waterbench`: WaterBench's open-ended prompts (the detection set of Gloaguen et al.).
+- `scripts/evaluate.py --task {gsm8k,humaneval,mbpp,waterbench}`: one JSON line per (problem, condition), resumable;
   `--summarize` prints accuracy, edits, repeats and detection rates per condition.
 
 ## Local setup (Mac or Linux)
@@ -31,7 +35,11 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-## TACC Lonestar6 (gpu-h100, 2x H100 80GB per node, allocation ASC26098)
+## TACC Lonestar6 (allocation ASC26098)
+
+GPU jobs default to gpu-h100 (2x H100 80GB per node, 4 nodes). Add `-p gpu-a100` (3x A100 40GB per node, 84
+nodes) or `-p gpu-a100-dev` (up to 2 hours) to `sbatch` when the H100 queue is long. The bf16 model (about
+32.5 GB) fits on either GPU.
 
 ```bash
 cd "$WORK/dlmcw/repo"
@@ -42,7 +50,7 @@ bash scripts/tacc/download_hf.sh
 bash scripts/tacc/download_data.sh
 # 3. compute node
 sbatch scripts/tacc/env_check.slurm
-sbatch scripts/tacc/smoke.slurm         # 5-question smoke test on H100 + float32 mask check
+sbatch scripts/tacc/smoke.slurm         # 5-question smoke test + float32 mask check (80 GB GPUs only)
 sbatch scripts/tacc/eval.slurm                 # unwatermarked GSM8K baseline, editing on and off
 TASK=humaneval sbatch scripts/tacc/eval.slurm  # same on HumanEval+ (TASK=mbpp for MBPP+)
 ```

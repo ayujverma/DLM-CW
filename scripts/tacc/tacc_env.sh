@@ -1,4 +1,6 @@
-# Shared environment and guardrails for TACC Lonestar6 scripts (gpu-h100: 2x H100 80GB per node).
+# Shared environment and guardrails for TACC Lonestar6 scripts. GPU jobs run on gpu-h100 (2x H100 80GB per
+# node, only 4 nodes) or on the A100 partitions (A100 40GB; gpu-a100 has 3 per node and 84 nodes). The model's
+# bf16 weights are about 32.5 GB, so one copy fits on either GPU, with little to spare on the A100.
 # Source this file; do not execute it directly.
 
 set -euo pipefail
@@ -22,8 +24,7 @@ DLMCW_VENV=${DLMCW_VENV:-$DLMCW_SCRATCH/venv}
 DLMCW_PY=$DLMCW_VENV/bin/python
 
 DLMCW_ACCOUNT=${DLMCW_ACCOUNT:-ASC26098}
-DLMCW_PARTITION=gpu-h100
-DLMCW_GPUS_PER_NODE=2
+DLMCW_PARTITIONS="gpu-h100 gpu-a100 gpu-a100-dev gpu-a100-small"
 DLMCW_UV_VERSION=0.13.9
 DLMCW_UV_SHA256=a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5
 DLMCW_PYTHON_VERSION=3.14.7
@@ -41,14 +42,16 @@ version_ge() {
     [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$2" ]]
 }
 
-# Compute-node guardrails: Slurm job, gpu-h100 partition, single node, offline HF.
+# Compute-node guardrails: Slurm job, H100 or A100 partition, single node, offline HF.
 require_job() {
     [[ -n "${SLURM_JOB_ID:-}" ]] || die "model execution must run inside sbatch (never on a login node)"
-    [[ "${SLURM_JOB_PARTITION:-}" == "$DLMCW_PARTITION" ]] \
-        || die "partition '${SLURM_JOB_PARTITION:-}' != '$DLMCW_PARTITION'"
+    [[ " $DLMCW_PARTITIONS " == *" ${SLURM_JOB_PARTITION:-} "* ]] \
+        || die "partition '${SLURM_JOB_PARTITION:-}' is not one of: $DLMCW_PARTITIONS"
     [[ "${SLURM_NNODES:-1}" == "1" ]] || die "multi-node jobs are disallowed (SLURM_NNODES=${SLURM_NNODES:-})"
     export HF_HUB_OFFLINE=1
     export TRANSFORMERS_OFFLINE=1
+    export USE_HUB_KERNELS=0  # no layer kernels fetched from the Hub: they can't download offline
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # less fragmentation; matters on the 40 GB A100s
 }
 
 enter_repo() {
@@ -62,17 +65,21 @@ enter_repo() {
     echo "repo $(pwd -P) commit $(git rev-parse --short HEAD)"
 }
 
-# Check that every GPU on the node is an H100 with a new enough driver. Writes the inventory to $1.
+# Check that the node's GPUs are all H100s or all A100s with a new enough driver, and set
+# DLMCW_GPUS_PER_NODE (one worker per GPU) and DLMCW_GPU_MIB (memory per GPU). Writes the inventory to $1.
 check_gpus() {  # check_gpus <inventory_file>
     command -v nvidia-smi >/dev/null || die "nvidia-smi not found: not a GPU node"
     export CUDA_DEVICE_ORDER=PCI_BUS_ID
     mkdir -p "$(dirname "$1")"
     nvidia-smi --query-gpu=index,pci.bus_id,name,memory.total,driver_version --format=csv,noheader \
         | tee "$1"
-    local n driver
-    n=$(grep -c . "$1")
-    [[ "$n" -eq "$DLMCW_GPUS_PER_NODE" ]] || die "expected $DLMCW_GPUS_PER_NODE GPUs, found $n"
-    if grep -v H100 "$1" >/dev/null; then die "non-H100 GPU on node"; fi
+    local driver
+    DLMCW_GPUS_PER_NODE=$(grep -c . "$1") || die "no GPUs on node"
+    if grep -v H100 "$1" >/dev/null && grep -v A100 "$1" >/dev/null; then
+        die "expected all H100 or all A100 GPUs on the node"
+    fi
+    DLMCW_GPU_MIB=$(head -1 "$1" | awk -F', ' '{print $4 + 0}')
+    echo "$DLMCW_GPUS_PER_NODE GPUs, $DLMCW_GPU_MIB MiB each"
     driver=$(head -1 "$1" | awk -F', ' '{print $5}')
     version_ge "$driver" "$DLMCW_MIN_DRIVER" \
         || die "driver $driver < $DLMCW_MIN_DRIVER for torch $DLMCW_TORCH_VERSION"

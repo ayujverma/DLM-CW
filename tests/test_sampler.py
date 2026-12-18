@@ -3,7 +3,7 @@ import torch
 
 from conftest import EOS_ID, MASK_ID, VOCAB
 from dlmcw.sampler import block_attention_mask, generate
-from dlmcw.watermark import score_tokens
+from dlmcw.watermark import gumbel_noise, score_tokens
 
 KEY = b"sampler-key"
 
@@ -187,3 +187,16 @@ def test_keyed_edits_are_the_greedy_ones():
         assert [(e.position, e.old, e.new) for e in out.edits] == ([(1, 2, 1)] if drawn == 2 else [])
         edited += drawn == 2
     assert 80 < edited < 160  # about 40% of 300 keys drew token 2
+
+
+def test_gumbel_scope_all_gates_commits_on_the_keyed_token():
+    """Published Gumbel rule: a slot is committed when its keyed token is confident, so a keyed 2 (p 0.25)
+    waits a pass and is then forced in by the fallback, while scope "fallback" writes the top token 1."""
+    model = two_slot([0.75, 0.25], [0.75, 0.25])
+    for i in range(200):
+        key = f"k{i}".encode()
+        keyed = int((torch.tensor([0.75, 0.25]).log() + gumbel_noise(key, [1], VOCAB8)[0, 1:3]).argmax()) + 1
+        out = generate(model, torch.tensor([[3, 4]]), mask_id=MASK8, eos_id=EOS8, gen_length=2, block_length=2,
+                       editing_threshold=None, temperature=1.0, key=key, watermark_scope="all")
+        assert out.tokens == [0, keyed] and out.n_forward == (1 if keyed == 1 else 2)
+        assert run_two_slot(model, key).tokens == [0, 1]
