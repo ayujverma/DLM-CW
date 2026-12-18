@@ -18,6 +18,8 @@ SETTINGS = [
     dict(temperature=1.0, seed=7),
     dict(kgw_key=b"wm", kgw_scheme="prev", watermark_scope="all"),
     dict(kgw_key=b"wm", kgw_scheme="position", kgw_delta=4.0),
+    dict(key=b"wm", watermark_scope="edit", near_tie=0.1),
+    dict(kgw_key=b"wm", kgw_scheme="position", watermark_scope="edit", near_tie=0.1),
 ]
 PROMPT_LENGTHS = [3, 10, 15, 16, 21]  # inside, at and across block boundaries (block_length 8)
 
@@ -35,7 +37,8 @@ def same(a, b):
     """Same decisions; the recorded probabilities may differ by float32 rounding of the batched forward."""
 
     def decisions(g):
-        return g.tokens, g.hit_eos, g.n_forward, [(e.position, e.old, e.new, e.forward, e.post_refinement) for e in g.edits]
+        edits = [(e.position, e.old, e.new, e.forward, e.post_refinement) for e in g.edits]
+        return g.tokens, g.hit_eos, g.n_forward, edits, g.swaps
 
     def close(x, y):
         return all(math.isclose(getattr(x, f), getattr(y, f), rel_tol=1e-5, abs_tol=1e-5) for f in FLOATS)
@@ -56,6 +59,7 @@ def test_batch_matches_one_at_a_time(batch_size):
     mismatched = [i for i in range(len(reqs)) if not same(got[i], alone[i])]
     assert not mismatched
     assert any(g.edits for g in alone) and any(not g.hit_eos for g in alone) and any(g.hit_eos for g in alone)
+    assert any(s.kept for g in alone for s in g.swaps) and any(not s.kept for g in alone for s in g.swaps)
 
 
 def test_padding_and_neighbours_do_not_leak():

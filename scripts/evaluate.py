@@ -12,6 +12,10 @@ Conditions (each with editing off and on; "on" is the model card's quality mode)
   wm_off / wm_on          T=1, keyed Gumbel noise with the detection key
   kgw_off / kgw_on        greedy with the green-list (KGW) watermark of the detection key (--kgw-scheme)
   kgwctrl_off / kgwctrl_on  the same with the control key
+  wmedit_on / kgwedit_on  this repo's method (scope "edit", dlmcw.sampler): the unwatermarked draft, then the
+                   key picks among near-ties (--near-tie) in editing passes; Gumbel, or a per-position green
+                   list (so run with --kgw-scheme position to score every row's kgw_p the same way)
+  wmeditctrl_on / kgweditctrl_on  the same with the control key
 Watermarked conditions use --scope: "fallback" (the watermark only picks fallback tokens) or "all" (every
 decision sees it, as in the published methods); see dlmcw.sampler. --threshold 1.0 commits one token per step.
   clean_on_hfmask  as clean_on, but with the 0/1 mask the model's own generate passes (earlier blocks
@@ -60,6 +64,10 @@ CONDITIONS = {
     "kgwctrl_off": dict(editing=False, kgw_key="control"),
     "kgwctrl_on": dict(editing=True, kgw_key="control"),
     "clean_on_hfmask": dict(editing=True, hf_mask=True),
+    "wmedit_on": dict(editing=True, key="detect", watermark_scope="edit"),
+    "wmeditctrl_on": dict(editing=True, key="control", watermark_scope="edit"),
+    "kgwedit_on": dict(editing=True, kgw_key="detect", kgw_scheme="position", watermark_scope="edit"),
+    "kgweditctrl_on": dict(editing=True, kgw_key="control", kgw_scheme="position", watermark_scope="edit"),
 }
 
 
@@ -108,10 +116,14 @@ def run(args: argparse.Namespace) -> None:
     def settings(i: int, cond: str) -> dict:
         kw = dict(CONDITIONS[cond], gen_length=args.gen_length)
         if "key" in kw:
-            kw.update(key=keys[kw["key"]], watermark_scope=args.scope)
+            kw.update(key=keys[kw["key"]])
+            kw.setdefault("watermark_scope", args.scope)
         if "kgw_key" in kw:
-            kw.update(kgw_key=keys[kw["kgw_key"]], kgw_delta=args.kgw_delta, kgw_gamma=args.kgw_gamma,
-                      kgw_scheme=args.kgw_scheme, watermark_scope=args.scope)
+            kw.update(kgw_key=keys[kw["kgw_key"]], kgw_delta=args.kgw_delta, kgw_gamma=args.kgw_gamma)
+            kw.setdefault("kgw_scheme", args.kgw_scheme)
+            kw.setdefault("watermark_scope", args.scope)
+        if kw.get("watermark_scope") == "edit":
+            kw.update(near_tie=args.near_tie, mark_passes=args.mark_passes)
         if args.threshold is not None:
             kw["threshold"] = args.threshold
         if "seed" in kw:
@@ -119,18 +131,20 @@ def run(args: argparse.Namespace) -> None:
         return kw
 
     todo = [(i, cond) for i in indices for cond in conditions if (i, cond) not in done]
-    kgw_detect = prev_score if args.kgw_scheme == "prev" else kgw_score
     llada = LLaDA21(args.model_dir, device=args.device, dtype=args.dtype)
     vocab = llada.model.config.vocab_size
 
     def record(i: int, cond: str, kw: dict, gen: Generation, seconds: float) -> dict:
         problem = problems[i]
         text = llada.decode(gen.tokens)
+        scheme = kw.get("kgw_scheme", args.kgw_scheme)
+        kgw_detect = prev_score if scheme == "prev" else kgw_score
         return {
             "index": i,
             "id": problem["id"],
             "condition": cond,
-            "scope": args.scope, "kgw_scheme": args.kgw_scheme, "kgw_delta": args.kgw_delta,
+            "scope": kw.get("watermark_scope", args.scope), "kgw_scheme": scheme, "kgw_delta": args.kgw_delta,
+            "near_tie": kw.get("near_tie"),
             "threshold": kw.get("threshold", QUALITY["threshold"]),
             **problem["grade"](text),
             "n_tokens": len(gen.tokens),
@@ -140,6 +154,8 @@ def run(args: argparse.Namespace) -> None:
             "repeats": repeated_words(text),
             # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
             "edits": [list(astuple(e)) for e in gen.edits],
+            "n_swaps_kept": sum(s.kept for s in gen.swaps),
+            "swaps": [list(astuple(s)) for s in gen.swaps],  # position, old, new, forward, kept
             "p_value": score_tokens(gen.tokens, key, vocab).p_value,
             "kgw_p": kgw_detect(gen.tokens, key, vocab, args.kgw_gamma).p_value,
             "seconds": round(seconds, 3),
@@ -179,8 +195,8 @@ def summarize(paths: list[str]) -> None:
         for r in map(json.loads, Path(p).read_text().splitlines()):
             by_cond[r["condition"]].append(r)
     print("| condition | n | accuracy | 95% CI | base | no EOS | visible edits | repeats | mean fwd | "
-          "Gumbel p<0.01 | KGW p<0.01 | s/problem |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+          "kept swaps | Gumbel p<0.01 | KGW p<0.01 | s/problem |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for cond, rs in by_cond.items():
         n = len(rs)
         if rs[0]["correct"] is None:  # waterbench: no right answer
@@ -192,6 +208,7 @@ def summarize(paths: list[str]) -> None:
         print(
             f"| {cond} | {n} | {acc_cols} | {sum(not r['hit_eos'] for r in rs)} | "
             f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['repeats'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
+            f"{sum(r.get('n_swaps_kept', 0) for r in rs) / n:.1f} | "
             f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r.get('kgw_p', 1) < 0.01 for r in rs) / n:.3f} | "
             f"{sum(r['seconds'] / r.get('batch_size', 1) for r in rs) / n:.1f} |"
         )
@@ -216,6 +233,9 @@ def main() -> None:
     ap.add_argument("--scope", choices=["fallback", "all"], default="fallback",
                     help="which decoding decisions the watermark affects (dlmcw.sampler)")
     ap.add_argument("--threshold", type=float, help="commit threshold (default: the model card's 0.7)")
+    ap.add_argument("--near-tie", type=float, default=0.5,
+                    help='scope "edit": a near-tie has at least this times the top token\'s probability')
+    ap.add_argument("--mark-passes", type=int, default=8, help='scope "edit": max watermarking passes per block')
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gen-length", type=int, default=2048)
     ap.add_argument("--batch-size", type=int, default=1, help="answers per forward pass (1 = one at a time)")
