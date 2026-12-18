@@ -119,3 +119,12 @@ def test_eos_stops_generation(tiny_model, prompt):
     out = run(eos_model, prompt, editing_threshold=None)
     assert out.hit_eos and out.tokens == []
     assert out.n_forward == 1  # one confident pass fills the first block with EOS
+
+
+def test_repeats_counts_immediate_repetitions():
+    from dlmcw.sampler import Generation
+
+    assert Generation([1, 2, 3, 4], False, 0).repeats == 0
+    assert Generation([5, 5], False, 0).repeats == 1  # "TotalTotal"
+    assert Generation([7, 8, 7, 8, 9], False, 0).repeats == 1  # "every morning every morning"
+    assert Generation([3, 3, 3], False, 0).repeats == 2  # "= = ="
