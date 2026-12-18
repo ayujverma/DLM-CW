@@ -9,25 +9,26 @@ The loop follows LLaDA2.1-mini's own `model.generate` (batch size 1, Hugging Fac
     block has no masks left, refinement continues for up to `max_post_steps` steps while edits happen.
   * Generation stops after the first block that leaves the output fully unmasked and containing EOS.
 
-Proposals are drawn in one of three ways:
-  * temperature 0: greedy, with the same ops as the reference.
-  * temperature > 0 with `seed`: a fresh multinomial draw every step, like the reference (but a separate RNG).
-  * temperature > 0 with `key`: every decision is the greedy one, and the key only picks the token of a
-    fallback commit (no position clears `threshold`), by Gumbel-max with noise fixed per (key, position),
-    see `dlmcw.watermark`. Since no earlier decision used that position's noise, the token is an exact
-    sample from the model's distribution at that step. A key never used for detection is the control.
-    This mirrors native sampling, which with thresholds of 0.5 or more can only threshold-commit or edit
-    in the top token, so it is random only in its fallback commits. Two alternatives failed on the real
-    model. Gating every decision on the keyed token's own probability holds back positions whose fixed
-    noise favours an unlikely token until the fallback forces them in (repeated neighbouring words), and
-    lets the key shield its own tokens from edits. Gating on the top probability but writing the keyed
-    token at threshold commits writes a non-top token at up to 30% of confident positions, EOS slots
-    included, and derailed answers.
-Greedy decoding can instead carry the green-list (KGW) watermark, `kgw_key`, see `dlmcw.kgw`. As with
-the Gumbel key, every decision stays greedy and only the token of a fallback commit is watermarked: the
-argmax of the logits plus kgw_delta on that position's green tokens. Adding the bias before every
-decision failed on the real model: it inflates the confidence of uncertain green tokens past the
-threshold, so neighbouring slots commit them in the same step ("ducks ducks", "eats eats").
+Unwatermarked proposals: temperature 0 is greedy, with the same ops as the reference; temperature > 0
+with `seed` is a fresh multinomial draw every step, like the reference (but a separate RNG).
+
+Watermarks: keyed Gumbel-max (`key`, temperature > 0, noise fixed per (key, position), `dlmcw.watermark`),
+or a green-list logit bias on greedy decoding (`kgw_key`, `dlmcw.kgw`): per position ("position") or on
+the previous token in expectation over the context, as in Gloaguen et al. 2025 ("prev"). A key never
+used for detection is the control. `watermark_scope` says which decisions see the watermark:
+  * "all": every decision is made on the watermarked proposal and its probability, as the published
+    diffusion-LM watermarks do (Gumbel: Bagchi et al.; green list: Gloaguen et al., who also remask by
+    the watermarked logits). The editor sees the watermark too. Those methods were evaluated on models
+    that commit one token per step; under LLaDA 2.1's parallel threshold commits this garbled answers
+    on the Mac: fixed Gumbel noise holds back slots whose noise favours an unlikely token until the
+    fallback forces it in, and a green-list bias pushes uncertain green tokens past the threshold in
+    neighbouring slots at once ("ducks ducks").
+  * "fallback": every decision is greedy on the model's own distribution, and the watermark only picks
+    the token of a fallback commit (one slot, no position clears `threshold`). The editor is the model's
+    own. For Gumbel that token is an exact sample, since no earlier decision used its noise. This
+    mirrors native sampling, which with thresholds of 0.5 or more is random only in fallback commits.
+With `threshold=1.0` every commit is a fallback commit, one token per step, so both scopes watermark
+every token, as in the published setting.
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -41,7 +42,7 @@ from typing import Callable
 
 import torch
 
-from dlmcw.kgw import green_lists
+from dlmcw.kgw import green_lists, prev_bias, prev_seed
 from dlmcw.watermark import gumbel_noise
 
 # model(x, attention_mask, position_ids) -> logits of shape (1, len(x), vocab)
@@ -127,12 +128,14 @@ def generate(
     kgw_key: bytes | None = None,
     kgw_delta: float = 2.0,
     kgw_gamma: float = 0.25,
+    kgw_scheme: str = "position",
+    watermark_scope: str = "fallback",
 ) -> Generation:
     """Generate from a (1, prompt_len) prompt. `editing_threshold=None` turns editing off.
 
     temperature 0 is greedy; temperature > 0 needs exactly one of `key` (keyed Gumbel noise, fixed per
-    position) or `seed` (fresh multinomial noise every step). `kgw_key` (greedy only) picks fallback
-    tokens with +kgw_delta on each position's green tokens (`dlmcw.kgw`).
+    position) or `seed` (fresh multinomial noise every step). `kgw_key` (greedy only) adds a green-list
+    bias, scheme "position" or "prev" (`dlmcw.kgw`). `watermark_scope` is "all" or "fallback" (module docstring).
     """
     if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
         raise ValueError(f"prompt_ids must have shape (1, n), got {tuple(prompt_ids.shape)}")
@@ -152,6 +155,10 @@ def generate(
         raise ValueError("temperature > 0 needs exactly one of key (keyed Gumbel) or seed (multinomial)")
     if kgw_key is not None and (temperature != 0 or not math.isfinite(kgw_delta) or not 0 < kgw_gamma < 1):
         raise ValueError("kgw_key needs greedy decoding, a finite kgw_delta and 0 < kgw_gamma < 1")
+    if kgw_scheme not in ("position", "prev") or watermark_scope not in ("all", "fallback"):
+        raise ValueError(f"unknown kgw_scheme {kgw_scheme!r} or watermark_scope {watermark_scope!r}")
+    watermarked = key is not None or kgw_key is not None
+    kgw_seed = prev_seed(kgw_key) if kgw_key is not None and kgw_scheme == "prev" else None
 
     device = prompt_ids.device
     n_prompt = prompt_ids.shape[1]
@@ -182,17 +189,27 @@ def generate(
                 break
 
             logits = model(cur, attn[:, :, :end, :end], position_ids[:, :end])[0, start:end]
-            n_forward += 1
-            if kgw_key is not None and green is None:
-                green = green_lists(kgw_key, gen_pos, logits.shape[-1], kgw_gamma).to(device)
             logits = logits.index_fill(-1, torch.tensor([mask_id], device=device), -torch.inf)
+            n_forward += 1
+            vocab = logits.shape[-1]
             if key is not None and noise is None:
-                noise = gumbel_noise(key, gen_pos, logits.shape[-1]).to(device)
-            tok, prob, probs = propose(logits, temperature, noise, rng)
+                noise = gumbel_noise(key, gen_pos, vocab).to(device)
+            if kgw_key is None:
+                tok, tok_prob, tok_probs = propose(logits, temperature, noise, rng)
+            else:
+                if kgw_seed is not None:  # depends on the current block, so recomputed every step
+                    prev = int(x[0, start - 1]) if start > 0 else None
+                    bias = prev_bias(logits, block, prev, mask_id, kgw_seed, kgw_gamma, kgw_delta)
+                else:
+                    if green is None:
+                        green = green_lists(kgw_key, gen_pos, vocab, kgw_gamma).to(device)
+                    bias = kgw_delta * green
+                tok, tok_prob, tok_probs = propose(logits + bias.to(logits.dtype), temperature, None, rng)
 
-            if noise is None:  # greedy or native: decide by the proposal itself
-                write = tok
-            else:  # keyed: decide and write greedily; the key only picks fallback tokens (module docstring)
+            if not watermarked or watermark_scope == "all":  # decide by the proposal itself
+                write, prob, probs = tok, tok_prob, tok_probs
+            else:  # greedy decisions on the model's own distribution; the watermark only picks fallback tokens
+                probs = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
                 prob, write = probs.max(dim=-1)
             commit = torch.zeros_like(active)
             if active.any():
@@ -201,11 +218,7 @@ def generate(
                     commit = confident
                 else:  # topk, not argmax, to break ties the way the reference does
                     commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
-                    if noise is not None:
-                        write = torch.where(commit, tok, write)
-                    if green is not None:
-                        biased = logits + (kgw_delta * green).to(logits.dtype)
-                        write = torch.where(commit, biased.argmax(dim=-1), write)
+                    write = torch.where(commit, tok, write)
 
             edit = torch.zeros_like(active)
             if editing_threshold is not None:

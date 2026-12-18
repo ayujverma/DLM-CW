@@ -1,20 +1,24 @@
 """Run LLaDA2.1-mini on a benchmark and write one JSON line per (problem, condition).
 
 Tasks: gsm8k (1,319 test questions, answer checked against the gold number), humaneval (164 HumanEval+
-problems) and mbpp (368 MBPP+ problems). Code is graded by running it on the EvalPlus test inputs: `correct`
-means it passes base and plus tests, `correct_base` the original tests only.
+problems), mbpp (368 MBPP+ problems) and waterbench (600 open-ended prompts, no right answer; for
+detection and fluency). Code is graded by running it on the EvalPlus test inputs: `correct` means it
+passes base and plus tests, `correct_base` the original tests only.
 
 Conditions (each with editing off and on; "on" is the model card's quality mode):
   clean_off / clean_on    greedy
   native_off / native_on  T=1, fresh multinomial noise every step (seeded), as the model's own sampler
   ctrl_off / ctrl_on      T=1, keyed Gumbel noise fixed per position, with a control key never detected
   wm_off / wm_on          T=1, keyed Gumbel noise with the detection key
-  kgw_off / kgw_on        greedy on logits with the green-list (KGW) bias of the detection key
+  kgw_off / kgw_on        greedy with the green-list (KGW) watermark of the detection key (--kgw-scheme)
   kgwctrl_off / kgwctrl_on  the same with the control key
+Watermarked conditions use --scope: "fallback" (the watermark only picks fallback tokens) or "all" (every
+decision sees it, as in the published methods); see dlmcw.sampler. --threshold 1.0 commits one token per step.
   clean_on_hfmask  as clean_on, but with the 0/1 mask the model's own generate passes (earlier blocks
                    can see the current one); for comparison with numbers produced by that generate
 
-Shard with --shard/--num-shards to run one process per GPU. Reruns skip rows already in --out.
+Shard with --shard/--num-shards to run one process per GPU. Reruns skip rows already in --out, so use a
+new --out for each scope / scheme / delta / threshold setting.
 
   python scripts/evaluate.py --task gsm8k --conditions clean_on,clean_off      # -> runs/gsm8k/shard0.jsonl
   python scripts/evaluate.py --task humaneval --conditions wm_off,wm_on --limit 5
@@ -31,14 +35,14 @@ from collections import defaultdict
 from dataclasses import astuple
 from pathlib import Path
 
-from dlmcw import code, gsm8k
-from dlmcw.kgw import kgw_score
-from dlmcw.llada import MODEL_ID, LLaDA21
+from dlmcw import code, gsm8k, waterbench
+from dlmcw.kgw import kgw_score, prev_score
+from dlmcw.llada import MODEL_ID, QUALITY, LLaDA21
 from dlmcw.quality import repeated_words
 from dlmcw.watermark import score_tokens
 
 DEFAULT_DATA = {"gsm8k": "data/gsm8k_test.jsonl", "humaneval": "data/HumanEvalPlus.jsonl.gz",
-                "mbpp": "data/MbppPlus.jsonl.gz"}
+                "mbpp": "data/MbppPlus.jsonl.gz", "waterbench": "data/WaterBench"}
 CONDITIONS = {
     "clean_off": dict(editing=False),
     "clean_on": dict(editing=True),
@@ -58,6 +62,8 @@ CONDITIONS = {
 
 def load_problems(task: str, path: str) -> list[dict]:
     """Each problem has an id, a user prompt and a grade(text) -> dict of result fields."""
+    if task == "waterbench":
+        return [{**r, "grade": lambda text: {"correct": None}} for r in waterbench.load_prompts(path)]
     if task == "gsm8k":
         return [{"id": i, "prompt": r["question"] + gsm8k.PROMPT_SUFFIX,
                  "grade": lambda text, gold=r["answer"]: {"gold": gold, "correct": gsm8k.is_correct(text, gold)}}
@@ -92,6 +98,7 @@ def run(args: argparse.Namespace) -> None:
     if out.exists():
         done = {(r["index"], r["condition"]) for r in map(json.loads, out.read_text().splitlines())}
 
+    kgw_detect = prev_score if args.kgw_scheme == "prev" else kgw_score
     llada = LLaDA21(args.model_dir, device=args.device, dtype=args.dtype)
     vocab = llada.model.config.vocab_size
     with out.open("a") as f:
@@ -102,9 +109,12 @@ def run(args: argparse.Namespace) -> None:
                     continue
                 kw = dict(CONDITIONS[cond])
                 if "key" in kw:
-                    kw["key"] = keys[kw["key"]]
+                    kw.update(key=keys[kw["key"]], watermark_scope=args.scope)
                 if "kgw_key" in kw:
-                    kw.update(kgw_key=keys[kw["kgw_key"]], kgw_delta=args.kgw_delta, kgw_gamma=args.kgw_gamma)
+                    kw.update(kgw_key=keys[kw["kgw_key"]], kgw_delta=args.kgw_delta, kgw_gamma=args.kgw_gamma,
+                              kgw_scheme=args.kgw_scheme, watermark_scope=args.scope)
+                if args.threshold is not None:
+                    kw["threshold"] = args.threshold
                 if "seed" in kw:
                     kw["seed"] = args.seed * 100003 + i  # a different native draw for every problem
                 t = time.time()
@@ -115,6 +125,8 @@ def run(args: argparse.Namespace) -> None:
                     "index": i,
                     "id": problem["id"],
                     "condition": cond,
+                    "scope": args.scope, "kgw_scheme": args.kgw_scheme, "kgw_delta": args.kgw_delta,
+                    "threshold": kw.get("threshold", QUALITY["threshold"]),
                     **problem["grade"](text),
                     "n_tokens": len(gen.tokens),
                     "hit_eos": gen.hit_eos,
@@ -124,7 +136,7 @@ def run(args: argparse.Namespace) -> None:
                     # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
                     "edits": [list(astuple(e)) for e in gen.edits],
                     "p_value": score_tokens(gen.tokens, key, vocab).p_value,
-                    "kgw_p": kgw_score(gen.tokens, key, vocab, args.kgw_gamma).p_value,
+                    "kgw_p": kgw_detect(gen.tokens, key, vocab, args.kgw_gamma).p_value,
                     "seconds": seconds,
                     "tokens": gen.tokens,
                     "text": text,
@@ -145,11 +157,14 @@ def summarize(paths: list[str]) -> None:
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for cond, rs in by_cond.items():
         n = len(rs)
-        acc = sum(r["correct"] for r in rs) / n
-        half = 1.96 * math.sqrt(acc * (1 - acc) / n)
-        base = f"{100 * sum(r['correct_base'] for r in rs) / n:.2f}" if "correct_base" in rs[0] else "-"
+        if rs[0]["correct"] is None:  # waterbench: no right answer
+            acc_cols = "- | - | -"
+        else:
+            acc = sum(r["correct"] for r in rs) / n
+            base = f"{100 * sum(r['correct_base'] for r in rs) / n:.2f}" if "correct_base" in rs[0] else "-"
+            acc_cols = f"{100 * acc:.2f} | ±{196 * math.sqrt(acc * (1 - acc) / n):.2f} | {base}"
         print(
-            f"| {cond} | {n} | {100 * acc:.2f} | ±{100 * half:.2f} | {base} | {sum(not r['hit_eos'] for r in rs)} | "
+            f"| {cond} | {n} | {acc_cols} | {sum(not r['hit_eos'] for r in rs)} | "
             f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['repeats'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
             f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r.get('kgw_p', 1) < 0.01 for r in rs) / n:.3f} | "
             f"{sum(r['seconds'] for r in rs) / n:.1f} |"
@@ -162,7 +177,7 @@ def main() -> None:
     ap.add_argument("--model-dir", default=MODEL_ID)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--dtype", default="auto")
-    ap.add_argument("--task", choices=["gsm8k", "humaneval", "mbpp"], default="gsm8k")
+    ap.add_argument("--task", choices=["gsm8k", "humaneval", "mbpp", "waterbench"], default="gsm8k")
     ap.add_argument("--data", help="task data file; downloaded there if missing (default: data/<official name>)")
     ap.add_argument("--conditions", default="clean_on,clean_off")
     ap.add_argument("--key", default="wm-key-0",
@@ -170,6 +185,11 @@ def main() -> None:
     ap.add_argument("--control-key", default="control-key-0")
     ap.add_argument("--kgw-delta", type=float, default=2.0, help="green-list logit bias")
     ap.add_argument("--kgw-gamma", type=float, default=0.25, help="green fraction of the vocabulary")
+    ap.add_argument("--kgw-scheme", choices=["position", "prev"], default="position",
+                    help="green list keyed on the position, or on the previous token (Gloaguen et al.)")
+    ap.add_argument("--scope", choices=["fallback", "all"], default="fallback",
+                    help="which decoding decisions the watermark affects (dlmcw.sampler)")
+    ap.add_argument("--threshold", type=float, help="commit threshold (default: the model card's 0.7)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gen-length", type=int, default=2048)
     ap.add_argument("--shard", type=int, default=0)
