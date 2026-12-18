@@ -121,10 +121,69 @@ def test_eos_stops_generation(tiny_model, prompt):
     assert out.n_forward == 1  # one confident pass fills the first block with EOS
 
 
-def test_repeats_counts_immediate_repetitions():
-    from dlmcw.sampler import Generation
+def test_keyed_commit_order_does_not_depend_on_the_key(tiny_model, prompt):
+    def masks_seen(key):
+        seen = []
 
-    assert Generation([1, 2, 3, 4], False, 0).repeats == 0
-    assert Generation([5, 5], False, 0).repeats == 1  # "TotalTotal"
-    assert Generation([7, 8, 7, 8, 9], False, 0).repeats == 1  # "every morning every morning"
-    assert Generation([3, 3, 3], False, 0).repeats == 2  # "= = ="
+        def recording_model(x, attention_mask, position_ids):
+            seen.append((x[0] == MASK_ID).clone())
+            return tiny_model(x, attention_mask, position_ids)
+
+        run(recording_model, prompt, temperature=1.0, key=key, editing_threshold=None, gen_length=16)
+        return seen
+
+    # Before any keyed token is fed back, the positions chosen for the first commit are the same for every key.
+    first = [masks_seen(k)[1] for k in (b"a", b"b", b"c", b"d")]
+    assert all(torch.equal(first[0], m) for m in first[1:])
+
+
+
+VOCAB8, MASK8, EOS8 = 8, 6, 7
+
+
+def two_slot(q_masked, q_filled):
+    """Generated slot 0 is token 0 (p ~ 1). Slot 1 is 1-vs-2 with probabilities q_masked while slot 1 is
+    still masked and q_filled once it holds a token (only seen by edits)."""
+
+    def model(x, attention_mask, position_ids):
+        logits = torch.full((1, x.shape[1], VOCAB8), -30.0)
+        logits[0, 2, 0] = 0.0
+        q = q_masked if x[0, 3] == MASK8 else q_filled
+        logits[0, 3, 1], logits[0, 3, 2] = torch.tensor(q).log()
+        return logits
+
+    return model
+
+
+def run_two_slot(model, key, editing_threshold=None):
+    return generate(model, torch.tensor([[3, 4]]), mask_id=MASK8, eos_id=EOS8, gen_length=2, block_length=2,
+                    editing_threshold=editing_threshold, temperature=1.0, key=key)
+
+
+def test_keyed_threshold_commits_write_the_top_token():
+    model = two_slot([0.75, 0.25], [0.75, 0.25])
+    for i in range(200):
+        out = run_two_slot(model, f"k{i}".encode())
+        assert out.tokens == [0, 1] and out.n_forward == 1  # both slots clear 0.7 on the first pass
+
+
+def test_keyed_fallback_token_is_an_exact_sample():
+    """Slot 1 never clears the threshold, so it is a fallback commit: a keyed draw that should be 2 w.p. 0.4."""
+    model = two_slot([0.6, 0.4], [0.6, 0.4])
+    n = 4000
+    twos = sum(run_two_slot(model, f"k{i}".encode()).tokens[1] == 2 for i in range(n))
+    assert abs(twos / n - 0.4) < 4 * (0.4 * 0.6 / n) ** 0.5
+
+
+def test_keyed_edits_are_the_greedy_ones():
+    """Once filled, slot 1 is 90/10 for token 1, so editing must turn every keyed 2 into 1, whatever the key."""
+    model = two_slot([0.6, 0.4], [0.9, 0.1])
+    edited = 0
+    for i in range(300):
+        key = f"k{i}".encode()
+        drawn = run_two_slot(model, key).tokens[1]
+        out = run_two_slot(model, key, editing_threshold=0.5)
+        assert out.tokens == [0, 1]
+        assert [(e.position, e.old, e.new) for e in out.edits] == ([(1, 2, 1)] if drawn == 2 else [])
+        edited += drawn == 2
+    assert 80 < edited < 160  # about 40% of 300 keys drew token 2

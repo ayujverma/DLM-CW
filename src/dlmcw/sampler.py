@@ -12,9 +12,17 @@ The loop follows LLaDA2.1-mini's own `model.generate` (batch size 1, Hugging Fac
 Proposals are drawn in one of three ways:
   * temperature 0: greedy, with the same ops as the reference.
   * temperature > 0 with `seed`: a fresh multinomial draw every step, like the reference (but a separate RNG).
-  * temperature > 0 with `key`: Gumbel-max with noise fixed per (key, position), see `dlmcw.watermark`.
-    Each proposal is a sample from the model's distribution, but the same noise is reused at every step,
-    which is a deliberate departure from native sampling. A key never used for detection is the control.
+  * temperature > 0 with `key`: every decision is the greedy one, and the key only picks the token of a
+    fallback commit (no position clears `threshold`), by Gumbel-max with noise fixed per (key, position),
+    see `dlmcw.watermark`. Since no earlier decision used that position's noise, the token is an exact
+    sample from the model's distribution at that step. A key never used for detection is the control.
+    This mirrors native sampling, which with thresholds of 0.5 or more can only threshold-commit or edit
+    in the top token, so it is random only in its fallback commits. Two alternatives failed on the real
+    model. Gating every decision on the keyed token's own probability holds back positions whose fixed
+    noise favours an unlikely token until the fallback forces them in (repeated neighbouring words), and
+    lets the key shield its own tokens from edits. Gating on the top probability but writing the keyed
+    token at threshold commits writes a non-top token at up to 30% of confident positions, EOS slots
+    included, and derailed answers.
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -57,15 +65,6 @@ class Generation:
     def visible_edits(self) -> list[Edit]:
         """Edits at positions that are in the returned answer (EOS position excluded)."""
         return [e for e in self.edits if 0 <= e.position < len(self.tokens)]
-
-    @property
-    def repeats(self) -> int:
-        """Positions that start an immediate repeat of the preceding 1-4 tokens ("TotalTotal", "= = =").
-
-        A cheap garbling signal that a number-only grader misses; some repeats are legitimate.
-        """
-        t = self.tokens
-        return sum(any(i >= n and t[i - n : i] == t[i : i + n] for n in range(1, 5)) for i in range(len(t)))
 
 
 def block_attention_mask(num_blocks: int, block_length: int, device: torch.device) -> torch.Tensor:
@@ -177,6 +176,10 @@ def generate(
                 noise = gumbel_noise(key, gen_pos, logits.shape[-1]).to(device)
             tok, prob, probs = propose(logits, temperature, noise, rng)
 
+            if noise is None:  # greedy or native: decide by the proposal itself
+                write = tok
+            else:  # keyed: decide and write greedily; the key only picks fallback tokens (module docstring)
+                prob, write = probs.max(dim=-1)
             commit = torch.zeros_like(active)
             if active.any():
                 confident = active & (prob > threshold)
@@ -184,21 +187,23 @@ def generate(
                     commit = confident
                 else:  # topk, not argmax, to break ties the way the reference does
                     commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
+                    if noise is not None:
+                        write = torch.where(commit, tok, write)
 
             edit = torch.zeros_like(active)
             if editing_threshold is not None:
-                edit = ~active & ~in_prompt & (prob > editing_threshold) & (tok != block)
+                edit = ~active & ~in_prompt & (prob > editing_threshold) & (write != block)
                 rows = edit.nonzero()[:, 0]
                 if len(rows):
                     old = block[rows]
                     old_p = probs[rows, old].float().tolist()
                     ent = _entropy(logits[rows], temperature).tolist()
                     for j, i in enumerate(rows.tolist()):
-                        edits.append(Edit(start + i - n_prompt, int(old[j]), int(tok[i]), n_forward,
+                        edits.append(Edit(start + i - n_prompt, int(old[j]), int(write[i]), n_forward,
                                           old_p[j], float(prob[i]), ent[j], not bool(active.any())))
 
             change = commit | edit
-            block[change] = tok[change]
+            block[change] = write[change]
 
             if not active.any() and not edit.any():
                 break

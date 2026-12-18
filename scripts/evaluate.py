@@ -31,6 +31,7 @@ from pathlib import Path
 
 from dlmcw import code, gsm8k
 from dlmcw.llada import MODEL_ID, LLaDA21
+from dlmcw.quality import repeated_words
 from dlmcw.watermark import score_tokens
 
 DEFAULT_DATA = {"gsm8k": "data/gsm8k_test.jsonl", "humaneval": "data/HumanEvalPlus.jsonl.gz",
@@ -110,7 +111,7 @@ def run(args: argparse.Namespace) -> None:
                     "hit_eos": gen.hit_eos,
                     "n_forward": gen.n_forward,
                     "n_visible_edits": len(gen.visible_edits),
-                    "repeats": gen.repeats,
+                    "repeats": repeated_words(text),
                     # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
                     "edits": [list(astuple(e)) for e in gen.edits],
                     "p_value": score_tokens(gen.tokens, key, vocab).p_value,
