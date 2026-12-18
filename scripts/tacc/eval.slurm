@@ -13,7 +13,8 @@
 #               (600 open-ended prompts). Default gsm8k.
 #   CONDITIONS  comma-separated, see scripts/evaluate.py. Default: unwatermarked greedy with editing on
 #               (model card quality mode) and off, plus editing on with the model's own 0/1 mask.
-#   EVAL_ARGS   extra evaluate.py flags (--scope, --kgw-scheme, --kgw-delta, --threshold, --gen-length).
+#   EVAL_ARGS   extra evaluate.py flags (--scope, --kgw-scheme, --kgw-delta, --threshold, --gen-length,
+#               --batch-size).
 # Submit from $WORK/dlmcw/repo:
 #   sbatch scripts/tacc/eval.slurm
 #   TASK=humaneval sbatch scripts/tacc/eval.slurm

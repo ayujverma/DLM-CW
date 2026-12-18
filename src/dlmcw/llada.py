@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import torch
 
 from dlmcw.device import resolve_device, resolve_dtype
-from dlmcw.sampler import Generation, generate
+from dlmcw.sampler import Decoder, Generation, generate, generate_batch
 
 MODEL_ID = "inclusionAI/LLaDA2.1-mini"
 
@@ -49,6 +51,31 @@ class LLaDA21:
             mask.masked_fill_(attention_mask == 0, torch.finfo(self.dtype).min)
         return self.model(x, attention_mask=mask, position_ids=position_ids).logits
 
+    def forward_rows(
+        self,
+        x: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        rows: torch.Tensor,
+        hf_mask: bool = False,
+    ) -> torch.Tensor:
+        """Batched forward (`dlmcw.sampler.BatchModelFn`): logits only at `rows` (B, k) of each sequence.
+
+        attention_mask (B, 1, L, L) holds 1 (attend), 0 (blocked by block causality) or -1 (padding).
+        Padding is always blocked, so a padded row sees what it would see alone, `hf_mask` included. The
+        head runs on the selected rows only: the model upcasts all logits to float32, and (B, L, vocab) of
+        them would not fit. Its backbone ends in the final norm, so this equals `forward(...)` at `rows`.
+        """
+        min_value = torch.finfo(self.dtype).min
+        if hf_mask:
+            mask = attention_mask.clamp(min=0).to(self.dtype).masked_fill(attention_mask < 0, min_value)
+        else:
+            mask = torch.zeros(attention_mask.shape, dtype=self.dtype, device=attention_mask.device)
+            mask.masked_fill_(attention_mask != 1, min_value)
+        hidden = self.model.model(x, attention_mask=mask, position_ids=position_ids)[0]
+        picked = hidden.gather(1, rows[..., None].expand(-1, -1, hidden.shape[-1]))
+        return self.model.lm_head(picked).float()
+
     def encode_chat(self, user_message: str) -> torch.Tensor:
         ids = self.tokenizer.apply_chat_template(
             [{"role": "user", "content": user_message}], add_generation_prompt=True, tokenize=True
@@ -60,13 +87,38 @@ class LLaDA21:
     def decode(self, tokens: list[int]) -> str:
         return self.tokenizer.decode(tokens, skip_special_tokens=True)
 
-    def generate(self, user_message: str, *, editing: bool, hf_mask: bool = False, **kwargs) -> Generation:
-        """Generate an answer with the model card's quality settings; `editing=False` turns edits off."""
-        settings = {**QUALITY, **kwargs}
+    def _settings(self, editing: bool, kwargs: dict) -> dict:
+        settings = {**QUALITY, **kwargs, "mask_id": self.mask_id, "eos_id": self.eos_id}
         if not editing:
             settings["editing_threshold"] = None
+        return settings
+
+    def generate(self, user_message: str, *, editing: bool, hf_mask: bool = False, **kwargs) -> Generation:
+        """Generate an answer with the model card's quality settings; `editing=False` turns edits off."""
 
         def model(x, attention_mask, position_ids):
             return self.forward(x, attention_mask, position_ids, hf_mask=hf_mask)
 
-        return generate(model, self.encode_chat(user_message), mask_id=self.mask_id, eos_id=self.eos_id, **settings)
+        return generate(model, self.encode_chat(user_message), **self._settings(editing, kwargs))
+
+    def generate_many(
+        self, requests: list[tuple[str, dict]], *, batch_size: int, hf_mask: bool = False
+    ) -> Iterator[tuple[int, Generation, float]]:
+        """Batched `generate` over (user_message, generate kwargs incl. `editing`) pairs.
+
+        Yields (request index, Generation, seconds since that request joined the batch) as each finishes.
+        """
+        started: dict[int, float] = {}
+
+        def decoders():
+            for j, (message, kwargs) in enumerate(requests):
+                kwargs = dict(kwargs)
+                editing = kwargs.pop("editing")
+                started[j] = time.time()
+                yield Decoder(self.encode_chat(message), **self._settings(editing, kwargs))
+
+        def model(x, attention_mask, position_ids, rows):
+            return self.forward_rows(x, attention_mask, position_ids, rows, hf_mask=hf_mask)
+
+        for j, gen in generate_batch(model, decoders(), batch_size):
+            yield j, gen, time.time() - started[j]

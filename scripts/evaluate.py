@@ -18,7 +18,9 @@ decision sees it, as in the published methods); see dlmcw.sampler. --threshold 1
                    can see the current one); for comparison with numbers produced by that generate
 
 Shard with --shard/--num-shards to run one process per GPU. Reruns skip rows already in --out, so use a
-new --out for each scope / scheme / delta / threshold setting.
+new --out for each scope / scheme / delta / threshold setting. --batch-size N runs N answers per forward
+pass (continuous batching, dlmcw.sampler.generate_batch); rows then finish out of order, and "seconds" is
+the time from joining the batch to finishing, so the summary divides it by the batch size.
 
   python scripts/evaluate.py --task gsm8k --conditions clean_on,clean_off      # -> runs/gsm8k/shard0.jsonl
   python scripts/evaluate.py --task humaneval --conditions wm_off,wm_on --limit 5
@@ -39,6 +41,7 @@ from dlmcw import code, gsm8k, waterbench
 from dlmcw.kgw import kgw_score, prev_score
 from dlmcw.llada import MODEL_ID, QUALITY, LLaDA21
 from dlmcw.quality import repeated_words
+from dlmcw.sampler import Generation
 from dlmcw.watermark import score_tokens
 
 DEFAULT_DATA = {"gsm8k": "data/gsm8k_test.jsonl", "humaneval": "data/HumanEvalPlus.jsonl.gz",
@@ -102,53 +105,72 @@ def run(args: argparse.Namespace) -> None:
             out.write_text(text)
         done = {(r["index"], r["condition"]) for r in map(json.loads, text.splitlines())}
 
+    def settings(i: int, cond: str) -> dict:
+        kw = dict(CONDITIONS[cond], gen_length=args.gen_length)
+        if "key" in kw:
+            kw.update(key=keys[kw["key"]], watermark_scope=args.scope)
+        if "kgw_key" in kw:
+            kw.update(kgw_key=keys[kw["kgw_key"]], kgw_delta=args.kgw_delta, kgw_gamma=args.kgw_gamma,
+                      kgw_scheme=args.kgw_scheme, watermark_scope=args.scope)
+        if args.threshold is not None:
+            kw["threshold"] = args.threshold
+        if "seed" in kw:
+            kw["seed"] = args.seed * 100003 + i  # a different native draw for every problem
+        return kw
+
+    todo = [(i, cond) for i in indices for cond in conditions if (i, cond) not in done]
     kgw_detect = prev_score if args.kgw_scheme == "prev" else kgw_score
     llada = LLaDA21(args.model_dir, device=args.device, dtype=args.dtype)
     vocab = llada.model.config.vocab_size
-    with out.open("a") as f:
-        for i in indices:
-            problem = problems[i]
-            for cond in conditions:
-                if (i, cond) in done:
-                    continue
-                kw = dict(CONDITIONS[cond])
-                if "key" in kw:
-                    kw.update(key=keys[kw["key"]], watermark_scope=args.scope)
-                if "kgw_key" in kw:
-                    kw.update(kgw_key=keys[kw["kgw_key"]], kgw_delta=args.kgw_delta, kgw_gamma=args.kgw_gamma,
-                              kgw_scheme=args.kgw_scheme, watermark_scope=args.scope)
-                if args.threshold is not None:
-                    kw["threshold"] = args.threshold
-                if "seed" in kw:
-                    kw["seed"] = args.seed * 100003 + i  # a different native draw for every problem
+
+    def record(i: int, cond: str, kw: dict, gen: Generation, seconds: float) -> dict:
+        problem = problems[i]
+        text = llada.decode(gen.tokens)
+        return {
+            "index": i,
+            "id": problem["id"],
+            "condition": cond,
+            "scope": args.scope, "kgw_scheme": args.kgw_scheme, "kgw_delta": args.kgw_delta,
+            "threshold": kw.get("threshold", QUALITY["threshold"]),
+            **problem["grade"](text),
+            "n_tokens": len(gen.tokens),
+            "hit_eos": gen.hit_eos,
+            "n_forward": gen.n_forward,
+            "n_visible_edits": len(gen.visible_edits),
+            "repeats": repeated_words(text),
+            # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
+            "edits": [list(astuple(e)) for e in gen.edits],
+            "p_value": score_tokens(gen.tokens, key, vocab).p_value,
+            "kgw_p": kgw_detect(gen.tokens, key, vocab, args.kgw_gamma).p_value,
+            "seconds": round(seconds, 3),
+            "batch_size": args.batch_size,
+            "tokens": gen.tokens,
+            "text": text,
+        }
+
+    def results():
+        """(index, condition, settings, Generation, seconds) for every row still to do."""
+        if args.batch_size == 1:
+            for i, cond in todo:
+                kw = settings(i, cond)
                 t = time.time()
-                gen = llada.generate(problem["prompt"], gen_length=args.gen_length, **kw)
-                seconds = round(time.time() - t, 3)
-                text = llada.decode(gen.tokens)
-                rec = {
-                    "index": i,
-                    "id": problem["id"],
-                    "condition": cond,
-                    "scope": args.scope, "kgw_scheme": args.kgw_scheme, "kgw_delta": args.kgw_delta,
-                    "threshold": kw.get("threshold", QUALITY["threshold"]),
-                    **problem["grade"](text),
-                    "n_tokens": len(gen.tokens),
-                    "hit_eos": gen.hit_eos,
-                    "n_forward": gen.n_forward,
-                    "n_visible_edits": len(gen.visible_edits),
-                    "repeats": repeated_words(text),
-                    # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
-                    "edits": [list(astuple(e)) for e in gen.edits],
-                    "p_value": score_tokens(gen.tokens, key, vocab).p_value,
-                    "kgw_p": kgw_detect(gen.tokens, key, vocab, args.kgw_gamma).p_value,
-                    "seconds": seconds,
-                    "tokens": gen.tokens,
-                    "text": text,
-                }
-                f.write(json.dumps(rec) + "\n")
-                f.flush()
-                print(f"{problem['id']} {cond} correct={rec['correct']} edits={len(gen.edits)} "
-                      f"fwd={gen.n_forward} {rec['seconds']:.1f}s", flush=True)
+                gen = llada.generate(problems[i]["prompt"], **kw)
+                yield i, cond, kw, gen, time.time() - t
+            return
+        for hf_mask in (False, True):  # the mask is per forward pass, so batch the two kinds apart
+            group = [(i, cond) for i, cond in todo if CONDITIONS[cond].get("hf_mask", False) == hf_mask]
+            kws = [{k: v for k, v in settings(i, cond).items() if k != "hf_mask"} for i, cond in group]
+            requests = [(problems[i]["prompt"], kw) for (i, _), kw in zip(group, kws)]
+            for j, gen, seconds in llada.generate_many(requests, batch_size=args.batch_size, hf_mask=hf_mask):
+                yield *group[j], kws[j], gen, seconds
+
+    with out.open("a") as f:
+        for i, cond, kw, gen, seconds in results():
+            rec = record(i, cond, kw, gen, seconds)
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+            print(f"{rec['id']} {cond} correct={rec['correct']} edits={len(gen.edits)} "
+                  f"fwd={gen.n_forward} {rec['seconds']:.1f}s", flush=True)
 
 
 def summarize(paths: list[str]) -> None:
@@ -171,7 +193,7 @@ def summarize(paths: list[str]) -> None:
             f"| {cond} | {n} | {acc_cols} | {sum(not r['hit_eos'] for r in rs)} | "
             f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['repeats'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
             f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r.get('kgw_p', 1) < 0.01 for r in rs) / n:.3f} | "
-            f"{sum(r['seconds'] for r in rs) / n:.1f} |"
+            f"{sum(r['seconds'] / r.get('batch_size', 1) for r in rs) / n:.1f} |"
         )
 
 
@@ -196,6 +218,7 @@ def main() -> None:
     ap.add_argument("--threshold", type=float, help="commit threshold (default: the model card's 0.7)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gen-length", type=int, default=2048)
+    ap.add_argument("--batch-size", type=int, default=1, help="answers per forward pass (1 = one at a time)")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0, help="max problems in this shard (0 = all)")
@@ -203,6 +226,8 @@ def main() -> None:
     args = ap.parse_args()
     args.data = args.data or DEFAULT_DATA[args.task]
     args.out = args.out or f"runs/{args.task}/shard{args.shard}.jsonl"
+    if args.batch_size < 1:
+        ap.error("--batch-size must be >= 1")
     if args.summarize:
         summarize(args.summarize)
     else:

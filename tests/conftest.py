@@ -24,13 +24,26 @@ class TinyBlockModel(nn.Module):
         additive = torch.zeros_like(attention_mask[0, 0]).masked_fill(attention_mask[0, 0] == 0, float("-inf"))
         return self.logits(x, additive, position_ids)
 
-    def logits(self, x, additive_mask, position_ids):
-        """Like real attention: the mask is added to the attention scores."""
+    def rows(self, x, attention_mask, position_ids, rows):
+        """Batched sampler-level call (`BatchModelFn`): logits at `rows` only; mask 1 attend, 0 or -1 blocked."""
+        additive = torch.zeros(attention_mask.shape).masked_fill(attention_mask != 1, float("-inf"))
+        h = self.hidden(x, additive, position_ids)
+        return self.head_logits(h.gather(1, rows[..., None].expand(-1, -1, h.shape[-1])))
+
+    def hidden(self, x, additive_mask, position_ids):
+        """Like real attention, the mask ((L, L) or per sequence (B, 1, L, L)) is added to the scores."""
+        if additive_mask.ndim == 4:
+            additive_mask = additive_mask[:, 0].repeat_interleave(self.attn.num_heads, dim=0)
         h = self.tok(x) + self.pos(position_ids)
-        h = h + self.attn(h, h, h, attn_mask=additive_mask, need_weights=False)[0]
+        return h + self.attn(h, h, h, attn_mask=additive_mask, need_weights=False)[0]
+
+    def head_logits(self, h):
         logits = 3.0 * self.head(h)
         logits[..., MASK_ID] = -1e4  # never propose the mask token
         return logits
+
+    def logits(self, x, additive_mask, position_ids):
+        return self.head_logits(self.hidden(x, additive_mask, position_ids))
 
 
 @pytest.fixture
