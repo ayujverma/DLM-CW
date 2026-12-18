@@ -49,8 +49,8 @@ def gumbel_noise(key: bytes, positions: list[int], vocab_size: int) -> torch.Ten
 @dataclass(frozen=True)
 class Detection:
     n_tokens: int
-    score: float  # S = sum of -log(1 - u)
-    p_value: float  # P(Gamma(n, 1) >= S); 1.0 when there are no tokens
+    score: float  # Gumbel: S = sum of -log(1 - u). KGW (dlmcw.kgw): number of green tokens.
+    p_value: float  # Gumbel: P(Gamma(n, 1) >= S). KGW: P(Binomial(n, gamma) >= greens). 1.0 if n = 0.
 
 
 def score_many(texts: list[list[int]], key: bytes, vocab_size: int) -> list[Detection]:
