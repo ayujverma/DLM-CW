@@ -55,11 +55,59 @@ def test_watermarked_generation_is_detected(tiny_model, prompt, editing_threshol
     assert score_tokens(out.tokens, b"other-key", VOCAB).p_value > 1e-4
 
 
-def test_key_and_temperature_must_agree(tiny_model, prompt):
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(temperature=1.0),  # stochastic needs a key or a seed
+        dict(temperature=1.0, key=KEY, seed=0),  # not both
+        dict(key=KEY),  # greedy takes neither
+        dict(seed=0),
+        dict(max_post_steps=-1),  # would return unresolved masks without a forward pass
+        dict(block_length=0),
+        dict(threshold=1.5),
+        dict(editing_threshold=-0.1),
+        dict(temperature=float("nan"), seed=0),
+        dict(eos_id=MASK_ID),
+    ],
+)
+def test_invalid_arguments_are_rejected(tiny_model, prompt, bad):
     with pytest.raises(ValueError):
-        run(tiny_model, prompt, temperature=1.0)
+        run(tiny_model, prompt, **bad)
+
+
+def test_prompt_with_mask_token_is_rejected(tiny_model):
     with pytest.raises(ValueError):
-        run(tiny_model, prompt, key=KEY)
+        run(tiny_model, torch.tensor([[1, MASK_ID, 3]]))
+
+
+def test_mask_token_is_never_proposed(tiny_model, prompt):
+    def mask_loving_model(x, attention_mask, position_ids):
+        logits = tiny_model(x, attention_mask, position_ids)
+        logits[..., MASK_ID] = 1e4  # the model's favourite token is the mask
+        return logits
+
+    for kw in [dict(), dict(temperature=1.0, key=KEY), dict(temperature=1.0, seed=0)]:
+        out = run(mask_loving_model, prompt, editing_threshold=0.0, **kw)
+        assert MASK_ID not in out.tokens and (out.hit_eos or len(out.tokens) == 48)
+
+
+def test_native_sampling_is_seeded_and_differs_from_keyed(tiny_model, prompt):
+    a = run(tiny_model, prompt, temperature=1.0, seed=1, gen_length=96).tokens
+    assert a == run(tiny_model, prompt, temperature=1.0, seed=1, gen_length=96).tokens
+    assert a != run(tiny_model, prompt, temperature=1.0, seed=2, gen_length=96).tokens
+    assert score_tokens(a, KEY, VOCAB).p_value > 1e-4  # not watermarked
+
+
+def test_edit_records_are_consistent(tiny_model, prompt):
+    out = run(tiny_model, prompt, temperature=1.0, key=KEY, editing_threshold=0.2, gen_length=96)
+    assert out.edits
+    for e in out.edits:
+        assert e.old != e.new and MASK_ID not in (e.old, e.new)
+        assert 0 <= e.old_probability <= 1 and 0.2 < e.new_probability <= 1
+        assert 0 <= e.entropy <= torch.log(torch.tensor(float(VOCAB))) + 1e-4
+    visible = out.visible_edits
+    assert all(0 <= e.position < len(out.tokens) for e in visible)
+    assert set(visible) <= set(out.edits)
 
 
 def test_eos_stops_generation(tiny_model, prompt):
