@@ -35,7 +35,11 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-## TACC Lonestar6 (gpu-h100, 2x H100 80GB per node, allocation ASC26098)
+## TACC Lonestar6 (allocation ASC26098)
+
+GPU jobs default to gpu-h100 (2x H100 80GB per node, 4 nodes). Add `-p gpu-a100` (3x A100 40GB per node, 84
+nodes) or `-p gpu-a100-dev` (up to 2 hours) to `sbatch` when the H100 queue is long. The bf16 model (about
+32.5 GB) fits on either GPU.
 
 ```bash
 cd "$WORK/dlmcw/repo"
@@ -46,7 +50,7 @@ bash scripts/tacc/download_hf.sh
 bash scripts/tacc/download_data.sh
 # 3. compute node
 sbatch scripts/tacc/env_check.slurm
-sbatch scripts/tacc/smoke.slurm         # 5-question smoke test on H100 + float32 mask check
+sbatch scripts/tacc/smoke.slurm         # 5-question smoke test + float32 mask check (80 GB GPUs only)
 sbatch scripts/tacc/eval.slurm                 # unwatermarked GSM8K baseline, editing on and off
 TASK=humaneval sbatch scripts/tacc/eval.slurm  # same on HumanEval+ (TASK=mbpp for MBPP+)
 ```

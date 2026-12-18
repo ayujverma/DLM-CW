@@ -8,9 +8,10 @@
 #SBATCH -o runs/slurm/%x-%j.out
 #SBATCH --no-requeue
 #
-# RUNS ON: Lonestar6 gpu-h100 compute node. Submit from $WORK/dlmcw/repo:
-#   sbatch scripts/tacc/env_check.slurm
-# Checks both H100s with one worker per GPU (exercising the launcher), then runs the CPU test suite.
+# RUNS ON: Lonestar6 H100 or A100 compute node. Submit from $WORK/dlmcw/repo:
+#   sbatch scripts/tacc/env_check.slurm                  # H100
+#   sbatch -p gpu-a100-dev scripts/tacc/env_check.slurm  # A100
+# Checks every GPU with one worker per GPU (exercising the launcher), then runs the CPU test suite.
 
 source "$SLURM_SUBMIT_DIR/scripts/tacc/tacc_env.sh"
 require_job

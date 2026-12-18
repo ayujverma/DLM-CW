@@ -8,7 +8,7 @@
 #SBATCH -o runs/slurm/%x-%j.out
 #SBATCH --no-requeue
 #
-# RUNS ON: Lonestar6 gpu-h100 node. LLaDA2.1-mini on one benchmark, one shard per H100.
+# RUNS ON: Lonestar6 H100 or A100 node. LLaDA2.1-mini on one benchmark, one shard per GPU.
 #   TASK        gsm8k (1,319 questions), humaneval (164 HumanEval+), mbpp (368 MBPP+) or waterbench
 #               (600 open-ended prompts). Default gsm8k.
 #   CONDITIONS  comma-separated, see scripts/evaluate.py. Default: unwatermarked greedy with editing on
@@ -17,7 +17,8 @@
 # Submit from $WORK/dlmcw/repo:
 #   sbatch scripts/tacc/eval.slurm
 #   TASK=humaneval sbatch scripts/tacc/eval.slurm
-# Rerunning with the same OUT (OUT=... sbatch ...) resumes where it stopped.
+#   TASK=mbpp sbatch -p gpu-a100 scripts/tacc/eval.slurm   # on 3x A100 40GB instead of 2x H100
+# Rerunning with the same OUT (OUT=... sbatch ...) resumes where it stopped, on a node with the same GPU count.
 
 source "$SLURM_SUBMIT_DIR/scripts/tacc/tacc_env.sh"
 require_job
@@ -39,6 +40,12 @@ OUT=${OUT:-$DLMCW_RESULTS/$TASK/$SLURM_JOB_ID}
 mkdir -p "$OUT"
 echo "TASK=$TASK CONDITIONS=$CONDITIONS OUT=$OUT"
 check_gpus "$OUT/gpu_inventory.txt"
+if [[ -f "$OUT/num_shards" ]]; then
+    [[ "$(cat "$OUT/num_shards")" == "$DLMCW_GPUS_PER_NODE" ]] \
+        || die "$OUT was split into $(cat "$OUT/num_shards") shards; resume it on a node with that many GPUs"
+else
+    echo "$DLMCW_GPUS_PER_NODE" > "$OUT/num_shards"
+fi
 stage_model
 
 for gpu in $(seq 0 $((DLMCW_GPUS_PER_NODE - 1))); do
