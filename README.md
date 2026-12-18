@@ -11,7 +11,9 @@ fix wrong answers, and whether they erase a keyed watermark when they do. Model:
 - `dlmcw.watermark`: the keyed Gumbel-max PRF, HMAC-SHA256(key, position), and its detector. The score
   sum of -log(1-u) is Gamma(n, 1) without the watermark. `calibrate_threshold` sets an empirical 1% FPR
   threshold from unwatermarked texts.
-- `dlmcw.llada`: loads LLaDA2.1-mini on cuda, mps or cpu and runs the sampler with the model card's quality
+- `dlmcw.llada`: loads LLaDA2.1-mini on cuda, mps or cpu with a real block-causal mask (the model's own
+  `generate` passes a 0/1 mask that attention adds rather than applies; `hf_mask=True` reproduces it), and
+  runs the sampler with the model card's quality
   settings (threshold 0.7, editing 0.5).
 
 ## Local setup (Mac or Linux)

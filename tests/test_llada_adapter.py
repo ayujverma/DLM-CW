@@ -21,9 +21,11 @@ class FakeTokenizer:
 
 
 class FakeHFModel(TinyBlockModel):
-    def forward(self, x, attention_mask, position_ids, output_attentions):
+    """Hugging Face-level fake: like LLaDA2.1's remote code, the 4D mask is added to attention scores as-is."""
+
+    def forward(self, x, attention_mask, position_ids):
         assert attention_mask.dtype == torch.float32  # cast to the model dtype
-        return SimpleNamespace(logits=super().forward(x, attention_mask, position_ids))
+        return SimpleNamespace(logits=self.logits(x, attention_mask[0, 0], position_ids))
 
 
 def devices():
@@ -57,3 +59,35 @@ def test_watermark_survives_device_choice(device):
     llada = make_adapter(device)
     out = llada.generate("Name a prime.", editing=True, gen_length=96, temperature=1.0, key=b"k")
     assert score_tokens(out.tokens, b"k", VOCAB).p_value < 1e-4
+
+
+class MaskRecorder(FakeHFModel):
+    def forward(self, x, attention_mask, position_ids):
+        self.last_mask = attention_mask
+        return super().forward(x, attention_mask, position_ids)
+
+
+def test_hf_mask_lets_earlier_blocks_see_later_ones():
+    # Same check as the smoke test's block-causal line, on the fake model.
+    llada = make_adapter("cpu")
+    n, b = 32, 16
+    mask01 = torch.tril(torch.ones(2, 2)).repeat_interleave(b, 0).repeat_interleave(b, 1)[None, None]
+    pos = torch.arange(n)[None]
+    x = torch.randint(0, 40, (1, n))
+    y = x.clone()
+    y[:, b:] = 7  # change only the second block
+    for hf_mask, leaks in [(False, False), (True, True)]:
+        a = llada.forward(x, mask01, pos, hf_mask=hf_mask)[0, :b]
+        c = llada.forward(y, mask01, pos, hf_mask=hf_mask)[0, :b]
+        assert (not torch.allclose(a, c)) == leaks
+
+
+def test_default_mask_is_additive_block_causal():
+    llada = make_adapter("cpu")
+    llada.model = MaskRecorder()
+    mask01 = torch.tensor([[[[1.0, 0.0], [1.0, 1.0]]]])
+    llada.forward(torch.zeros(1, 2, dtype=torch.long), mask01, torch.arange(2)[None])
+    assert llada.model.last_mask[0, 0, 0, 1] == torch.finfo(torch.float32).min
+    assert llada.model.last_mask[0, 0, 1].tolist() == [0.0, 0.0]
+    llada.forward(torch.zeros(1, 2, dtype=torch.long), mask01, torch.arange(2)[None], hf_mask=True)
+    assert torch.equal(llada.model.last_mask, mask01)  # Hugging Face generate passes 0/1 unchanged
