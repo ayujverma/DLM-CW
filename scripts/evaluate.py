@@ -96,7 +96,11 @@ def run(args: argparse.Namespace) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if out.exists():
-        done = {(r["index"], r["condition"]) for r in map(json.loads, out.read_text().splitlines())}
+        text = out.read_text()
+        if not text.endswith("\n"):  # killed mid-write (e.g. at the job's time limit): drop the partial row
+            text = text[: text.rfind("\n") + 1]
+            out.write_text(text)
+        done = {(r["index"], r["condition"]) for r in map(json.loads, text.splitlines())}
 
     kgw_detect = prev_score if args.kgw_scheme == "prev" else kgw_score
     llada = LLaDA21(args.model_dir, device=args.device, dtype=args.dtype)
