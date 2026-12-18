@@ -58,6 +58,15 @@ class Generation:
         """Edits at positions that are in the returned answer (EOS position excluded)."""
         return [e for e in self.edits if 0 <= e.position < len(self.tokens)]
 
+    @property
+    def repeats(self) -> int:
+        """Positions that start an immediate repeat of the preceding 1-4 tokens ("TotalTotal", "= = =").
+
+        A cheap garbling signal that a number-only grader misses; some repeats are legitimate.
+        """
+        t = self.tokens
+        return sum(any(i >= n and t[i - n : i] == t[i : i + n] for n in range(1, 5)) for i in range(len(t)))
+
 
 def block_attention_mask(num_blocks: int, block_length: int, device: torch.device) -> torch.Tensor:
     """(1, 1, L, L) mask of ones and zeros: block i attends to blocks 0..i.

@@ -5,10 +5,12 @@ For each question it runs:
   hf_mask    our sampler, greedy, editing on, same 0/1 mask   -> must equal `reference` token for token
   clean_off  our sampler, greedy, editing off  (these four use a real block-causal mask)
   clean_on   our sampler, greedy, editing on
-  wm_off     watermarked (temperature 1), editing off
-  wm_on      watermarked (temperature 1), editing on
-and reports correctness, edit counts (visible in the answer / all), watermark p-values, and seconds per
-forward pass.
+  native_*   temperature 1, fresh multinomial noise every step (seeded), editing off / on
+  ctrl_*     temperature 1, keyed Gumbel noise with a control key, editing off / on
+  wm_*       temperature 1, keyed Gumbel noise with the detection key, editing off / on
+and reports correctness, edit counts (visible in the answer / all), immediate repeats (garbling),
+watermark p-values with the detection key, and seconds per forward pass. The JSON keeps token ids and
+every edit's probabilities and entropy for offline analysis.
 
   python scripts/smoke.py --n 5 --out runs/smoke.json
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from dataclasses import astuple
 from pathlib import Path
 
 import torch
@@ -37,8 +40,13 @@ def sync(device: torch.device) -> None:
         torch.mps.synchronize()
 
 
-def block_causal_check(llada: LLaDA21, prompt: torch.Tensor, hf_mask: bool) -> float:
-    """Max change in the prompt block's logits when only a later block changes (0 if block-causal)."""
+def block_causal_check(llada: LLaDA21, prompt: torch.Tensor, hf_mask: bool) -> dict:
+    """How much the prompt block's logits move when only a later block changes (0 if block-causal).
+
+    `floor` is the bf16 noise floor: the same prompt block computed with and without the later blocks
+    present. With a working mask those carry the same information, so any difference is numerics
+    (kernel tiling, MoE batching). A leak well above the floor means the mask is not blocking.
+    """
     b = QUALITY["block_length"]
     n = -(-prompt.shape[1] // b) * b + b
     x = torch.full((1, n), llada.mask_id, dtype=torch.long, device=llada.device)
@@ -46,10 +54,16 @@ def block_causal_check(llada: LLaDA21, prompt: torch.Tensor, hf_mask: bool) -> f
     attn = block_attention_mask(n // b, b, llada.device)
     pos = torch.arange(n, device=llada.device)[None]
     with torch.no_grad():
-        a = llada.forward(x, attn, pos, hf_mask=hf_mask)[0, :b].float()
+        full = llada.forward(x, attn, pos, hf_mask=hf_mask)[0, :b].float()
+        alone = llada.forward(x[:, :b], attn[:, :, :b, :b], pos[:, :b], hf_mask=hf_mask)[0, :b].float()
         x[:, -b:] = 1000  # change only the last block
-        c = llada.forward(x, attn, pos, hf_mask=hf_mask)[0, :b].float()
-    return (a - c).abs().max().item()
+        changed = llada.forward(x, attn, pos, hf_mask=hf_mask)[0, :b].float()
+    return {
+        "leak": (full - changed).abs().max().item(),
+        "floor": (full - alone).abs().max().item(),
+        "leak_prob": (full.softmax(-1) - changed.softmax(-1)).abs().max().item(),
+        "argmax_changed": int((full.argmax(-1) != changed.argmax(-1)).sum()),
+    }
 
 
 def main() -> None:
@@ -62,6 +76,7 @@ def main() -> None:
     ap.add_argument("--gsm8k", default="data/gsm8k_test.jsonl")
     ap.add_argument("--key", default="smoke-key-0")
     ap.add_argument("--out", default="runs/smoke.json")
+    ap.add_argument("--leak-only", action="store_true", help="only run the block-causal checks")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -75,8 +90,12 @@ def main() -> None:
     rows = load_test(args.gsm8k)[: args.n]
     first = llada.encode_chat(rows[0]["question"] + PROMPT_SUFFIX)
     leak = {name: block_causal_check(llada, first, hf_mask) for name, hf_mask in [("ours", False), ("hf", True)]}
-    print(f"block-causal check, max prompt-logit change from a later block (0 = enforced): "
-          f"our mask {leak['ours']:.4g}, HF generate's mask {leak['hf']:.4g}")
+    for name, r in leak.items():
+        print(f"block-causal check, {name} mask: max prompt-logit change from a later block {r['leak']:.4g} "
+              f"(bf16 noise floor {r['floor']:.4g}), max prob change {r['leak_prob']:.3g}, "
+              f"argmax changed at {r['argmax_changed']}/{QUALITY['block_length']} positions")
+    if args.leak_only:
+        return
 
     results = []
     for i, row in enumerate(rows):
@@ -100,6 +119,10 @@ def main() -> None:
             "hf_mask": dict(editing=True, hf_mask=True),
             "clean_off": dict(editing=False),
             "clean_on": dict(editing=True),
+            "native_off": dict(editing=False, temperature=1.0, seed=i),
+            "native_on": dict(editing=True, temperature=1.0, seed=i),
+            "ctrl_off": dict(editing=False, temperature=1.0, key=b"control-" + key),
+            "ctrl_on": dict(editing=True, temperature=1.0, key=b"control-" + key),
             "wm_off": dict(editing=False, temperature=1.0, key=key),
             "wm_on": dict(editing=True, temperature=1.0, key=key),
         }
@@ -119,17 +142,22 @@ def main() -> None:
                 "n_forward": gen.n_forward,
                 "n_edits": len(gen.edits),
                 "n_visible_edits": len(gen.visible_edits),
+                "repeats": gen.repeats,
                 "p_value": det.p_value,
                 "seconds": seconds,
                 "sec_per_forward": seconds / max(gen.n_forward, 1),
                 "text": text,
+                "token_ids": gen.tokens,
+                # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
+                "edits": [list(astuple(e)) for e in gen.edits],
             }
         rec["hf_mask_matches_reference"] = gens["hf_mask"].tokens == ref
         results.append(rec)
         print(
             f"[{i}] gold {row['answer']:>6} | ref {'ok ' if rec['reference']['correct'] else 'BAD'} match {rec['hf_mask_matches_reference']} | "
             + " | ".join(
-                f"{n}: {'ok ' if rec[n]['correct'] else 'BAD'} edits {rec[n]['n_visible_edits']:>3}/{rec[n]['n_edits']:<3} p {rec[n]['p_value']:.1e}"
+                f"{n}: {'ok ' if rec[n]['correct'] else 'BAD'} edits {rec[n]['n_visible_edits']}/{rec[n]['n_edits']} "
+                f"rep {rec[n]['repeats']} p {rec[n]['p_value']:.1e}"
                 for n in runs
             )
             + f" | {rec['clean_on']['sec_per_forward']:.2f} s/fwd",
