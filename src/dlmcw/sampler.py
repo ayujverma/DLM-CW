@@ -12,13 +12,17 @@ The loop follows LLaDA2.1-mini's own `model.generate` (batch size 1, Hugging Fac
 Proposals are drawn in one of three ways:
   * temperature 0: greedy, with the same ops as the reference.
   * temperature > 0 with `seed`: a fresh multinomial draw every step, like the reference (but a separate RNG).
-  * temperature > 0 with `key`: Gumbel-max with noise fixed per (key, position), see `dlmcw.watermark`.
-    The same noise is reused at every step, so which positions to commit is decided from the noise-free
-    top probability, not from the keyed token's own probability. A position's noise then only picks its
-    token at the step it is committed, and that token is an exact sample from the model's distribution
-    at that step. (Gating on the keyed token's probability, as native sampling does, holds back every
-    position whose fixed noise favours an unlikely token until the single-commit fallback forces it in,
-    which garbles text with repeated neighbouring words.) A key never used for detection is the control.
+  * temperature > 0 with `key`: every decision is the greedy one, and the key only picks the token of a
+    fallback commit (no position clears `threshold`), by Gumbel-max with noise fixed per (key, position),
+    see `dlmcw.watermark`. Since no earlier decision used that position's noise, the token is an exact
+    sample from the model's distribution at that step. A key never used for detection is the control.
+    This mirrors native sampling, which with thresholds of 0.5 or more can only threshold-commit or edit
+    in the top token, so it is random only in its fallback commits. Two alternatives failed on the real
+    model. Gating every decision on the keyed token's own probability holds back positions whose fixed
+    noise favours an unlikely token until the fallback forces them in (repeated neighbouring words), and
+    lets the key shield its own tokens from edits. Gating on the top probability but writing the keyed
+    token at threshold commits writes a non-top token at up to 30% of confident positions, EOS slots
+    included, and derailed answers.
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -172,30 +176,34 @@ def generate(
                 noise = gumbel_noise(key, gen_pos, logits.shape[-1]).to(device)
             tok, prob, probs = propose(logits, temperature, noise, rng)
 
-            # Keyed: commit by the noise-free top probability (see the module docstring).
-            confidence = probs.max(dim=-1).values if noise is not None else prob
+            if noise is None:  # greedy or native: decide by the proposal itself
+                write = tok
+            else:  # keyed: decide and write greedily; the key only picks fallback tokens (module docstring)
+                prob, write = probs.max(dim=-1)
             commit = torch.zeros_like(active)
             if active.any():
-                confident = active & (confidence > threshold)
+                confident = active & (prob > threshold)
                 if confident.any():
                     commit = confident
                 else:  # topk, not argmax, to break ties the way the reference does
-                    commit[torch.topk(torch.where(active, confidence, -torch.inf), k=1).indices] = True
+                    commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
+                    if noise is not None:
+                        write = torch.where(commit, tok, write)
 
             edit = torch.zeros_like(active)
             if editing_threshold is not None:
-                edit = ~active & ~in_prompt & (prob > editing_threshold) & (tok != block)
+                edit = ~active & ~in_prompt & (prob > editing_threshold) & (write != block)
                 rows = edit.nonzero()[:, 0]
                 if len(rows):
                     old = block[rows]
                     old_p = probs[rows, old].float().tolist()
                     ent = _entropy(logits[rows], temperature).tolist()
                     for j, i in enumerate(rows.tolist()):
-                        edits.append(Edit(start + i - n_prompt, int(old[j]), int(tok[i]), n_forward,
+                        edits.append(Edit(start + i - n_prompt, int(old[j]), int(write[i]), n_forward,
                                           old_p[j], float(prob[i]), ent[j], not bool(active.any())))
 
             change = commit | edit
-            block[change] = tok[change]
+            block[change] = write[change]
 
             if not active.any() and not edit.any():
                 break

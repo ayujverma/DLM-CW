@@ -137,27 +137,53 @@ def test_keyed_commit_order_does_not_depend_on_the_key(tiny_model, prompt):
     assert all(torch.equal(first[0], m) for m in first[1:])
 
 
-def test_keyed_token_is_an_exact_sample_when_committed():
-    """Slot 1 is 75/25 between tokens 1 and 2 while slot 0 is masked, and 90/10 once slot 0 is filled.
 
-    Both slots clear the 0.7 threshold on the first pass, so slot 1 must be a 75/25 draw. Gating on the
-    keyed token's own probability would hold back the 25% whose noise picks token 2 and re-decide them
-    under the 90/10 distribution with the same noise, giving token 2 only 10% of the time.
-    """
-    vocab, mask_id, eos_id = 8, 6, 7
+VOCAB8, MASK8, EOS8 = 8, 6, 7
 
-    def two_slot_model(x, attention_mask, position_ids):
-        logits = torch.full((1, x.shape[1], vocab), -30.0)
-        logits[0, 2, 0] = 0.0  # slot 0: token 0, p ~ 1
-        q = [0.75, 0.25] if x[0, 2] == mask_id else [0.9, 0.1]
+
+def two_slot(q_masked, q_filled):
+    """Generated slot 0 is token 0 (p ~ 1). Slot 1 is 1-vs-2 with probabilities q_masked while slot 1 is
+    still masked and q_filled once it holds a token (only seen by edits)."""
+
+    def model(x, attention_mask, position_ids):
+        logits = torch.full((1, x.shape[1], VOCAB8), -30.0)
+        logits[0, 2, 0] = 0.0
+        q = q_masked if x[0, 3] == MASK8 else q_filled
         logits[0, 3, 1], logits[0, 3, 2] = torch.tensor(q).log()
         return logits
 
+    return model
+
+
+def run_two_slot(model, key, editing_threshold=None):
+    return generate(model, torch.tensor([[3, 4]]), mask_id=MASK8, eos_id=EOS8, gen_length=2, block_length=2,
+                    editing_threshold=editing_threshold, temperature=1.0, key=key)
+
+
+def test_keyed_threshold_commits_write_the_top_token():
+    model = two_slot([0.75, 0.25], [0.75, 0.25])
+    for i in range(200):
+        out = run_two_slot(model, f"k{i}".encode())
+        assert out.tokens == [0, 1] and out.n_forward == 1  # both slots clear 0.7 on the first pass
+
+
+def test_keyed_fallback_token_is_an_exact_sample():
+    """Slot 1 never clears the threshold, so it is a fallback commit: a keyed draw that should be 2 w.p. 0.4."""
+    model = two_slot([0.6, 0.4], [0.6, 0.4])
     n = 4000
-    twos = 0
-    for i in range(n):
-        out = generate(two_slot_model, torch.tensor([[3, 4]]), mask_id=mask_id, eos_id=eos_id, gen_length=2,
-                       block_length=2, editing_threshold=None, temperature=1.0, key=f"k{i}".encode())
-        assert out.tokens[0] == 0 and out.n_forward == 1
-        twos += out.tokens[1] == 2
-    assert abs(twos / n - 0.25) < 4 * (0.25 * 0.75 / n) ** 0.5
+    twos = sum(run_two_slot(model, f"k{i}".encode()).tokens[1] == 2 for i in range(n))
+    assert abs(twos / n - 0.4) < 4 * (0.4 * 0.6 / n) ** 0.5
+
+
+def test_keyed_edits_are_the_greedy_ones():
+    """Once filled, slot 1 is 90/10 for token 1, so editing must turn every keyed 2 into 1, whatever the key."""
+    model = two_slot([0.6, 0.4], [0.9, 0.1])
+    edited = 0
+    for i in range(300):
+        key = f"k{i}".encode()
+        drawn = run_two_slot(model, key).tokens[1]
+        out = run_two_slot(model, key, editing_threshold=0.5)
+        assert out.tokens == [0, 1]
+        assert [(e.position, e.old, e.new) for e in out.edits] == ([(1, 2, 1)] if drawn == 2 else [])
+        edited += drawn == 2
+    assert 80 < edited < 160  # about 40% of 300 keys drew token 2
