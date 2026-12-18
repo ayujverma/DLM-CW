@@ -50,6 +50,7 @@ require_job() {
     [[ "${SLURM_NNODES:-1}" == "1" ]] || die "multi-node jobs are disallowed (SLURM_NNODES=${SLURM_NNODES:-})"
     export HF_HUB_OFFLINE=1
     export TRANSFORMERS_OFFLINE=1
+    export USE_HUB_KERNELS=0  # no layer kernels fetched from the Hub: they can't download offline
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # less fragmentation; matters on the 40 GB A100s
 }
 

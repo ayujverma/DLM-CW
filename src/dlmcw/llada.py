@@ -31,8 +31,10 @@ class LLaDA21:
         self.dtype = resolve_dtype(dtype, self.device)
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
         # device_map loads weights straight onto the device; on a Mac this avoids a second 32 GB copy.
+        # use_kernels=False: on CUDA, transformers 5 otherwise swaps layers for kernels downloaded from the
+        # Hub, which fails offline on compute nodes and would compute differently from the plain PyTorch on MPS.
         self.model = AutoModelForCausalLM.from_pretrained(
-            model_dir, trust_remote_code=True, dtype=self.dtype, device_map={"": str(self.device)}
+            model_dir, trust_remote_code=True, dtype=self.dtype, device_map={"": str(self.device)}, use_kernels=False
         ).eval()
         self.mask_id = self.tokenizer.convert_tokens_to_ids("<|mask|>")
         self.eos_id = self.tokenizer.eos_token_id
