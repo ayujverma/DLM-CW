@@ -1,0 +1,126 @@
+"""Run LLaDA2.1-mini on GSM8K test questions and write one JSON line per (question, condition).
+
+Conditions:
+  clean_off  greedy, editing off          clean_on  greedy, editing on (model card quality mode)
+  wm_off     watermarked T=1, editing off  wm_on     watermarked T=1, editing on
+
+Shard with --shard/--num-shards to run one process per GPU. Reruns skip rows already in --out.
+
+  python scripts/eval_gsm8k.py --conditions clean_on,clean_off --out runs/gsm8k/shard0.jsonl
+  python scripts/eval_gsm8k.py --summarize runs/gsm8k/*.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from collections import defaultdict
+from pathlib import Path
+
+from dlmcw.gsm8k import PROMPT_SUFFIX, is_correct, load_test
+from dlmcw.llada import MODEL_ID, LLaDA21
+from dlmcw.watermark import score_tokens
+
+CONDITIONS = {
+    "clean_off": dict(editing=False),
+    "clean_on": dict(editing=True),
+    "wm_off": dict(editing=False, temperature=1.0),
+    "wm_on": dict(editing=True, temperature=1.0),
+}
+
+
+def run(args: argparse.Namespace) -> None:
+    conditions = args.conditions.split(",")
+    unknown = set(conditions) - set(CONDITIONS)
+    if unknown:
+        raise SystemExit(f"unknown conditions {sorted(unknown)}; choose from {list(CONDITIONS)}")
+    key = args.key.encode()
+
+    rows = load_test(args.gsm8k)
+    indices = [i for i in range(len(rows)) if i % args.num_shards == args.shard]
+    if args.limit:
+        indices = indices[: args.limit]
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    done = set()
+    if out.exists():
+        done = {(r["index"], r["condition"]) for r in map(json.loads, out.read_text().splitlines())}
+
+    llada = LLaDA21(args.model_dir, device=args.device, dtype=args.dtype)
+    vocab = llada.model.config.vocab_size
+    with out.open("a") as f:
+        for i in indices:
+            question = rows[i]["question"] + PROMPT_SUFFIX
+            for cond in conditions:
+                if (i, cond) in done:
+                    continue
+                kw = dict(CONDITIONS[cond])
+                if "temperature" in kw:
+                    kw["key"] = key
+                t = time.time()
+                gen = llada.generate(question, gen_length=args.gen_length, **kw)
+                text = llada.decode(gen.tokens)
+                rec = {
+                    "index": i,
+                    "condition": cond,
+                    "gold": rows[i]["answer"],
+                    "correct": is_correct(text, rows[i]["answer"]),
+                    "n_tokens": len(gen.tokens),
+                    "hit_eos": gen.hit_eos,
+                    "n_forward": gen.n_forward,
+                    "edits": [[e.position, e.old, e.new, e.forward] for e in gen.edits],
+                    "p_value": score_tokens(gen.tokens, key, vocab).p_value,
+                    "seconds": round(time.time() - t, 3),
+                    "tokens": gen.tokens,
+                    "text": text,
+                }
+                f.write(json.dumps(rec) + "\n")
+                f.flush()
+                print(f"{i} {cond} correct={rec['correct']} edits={len(gen.edits)} "
+                      f"fwd={gen.n_forward} {rec['seconds']:.1f}s", flush=True)
+
+
+def summarize(paths: list[str]) -> None:
+    by_cond = defaultdict(list)
+    for p in paths:
+        for r in map(json.loads, Path(p).read_text().splitlines()):
+            by_cond[r["condition"]].append(r)
+    print("| condition | n | accuracy | 95% CI | no EOS | mean edits | mean fwd | p<0.01 | s/question |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for cond, rs in by_cond.items():
+        n = len(rs)
+        acc = sum(r["correct"] for r in rs) / n
+        half = 1.96 * math.sqrt(acc * (1 - acc) / n)
+        print(
+            f"| {cond} | {n} | {100 * acc:.2f} | ±{100 * half:.2f} | {sum(not r['hit_eos'] for r in rs)} | "
+            f"{sum(len(r['edits']) for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
+            f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r['seconds'] for r in rs) / n:.1f} |"
+        )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--summarize", nargs="+", metavar="JSONL")
+    ap.add_argument("--model-dir", default=MODEL_ID)
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--dtype", default="auto")
+    ap.add_argument("--gsm8k", default="data/gsm8k_test.jsonl")
+    ap.add_argument("--conditions", default="clean_on,clean_off")
+    ap.add_argument("--key", default="wm-key-0")
+    ap.add_argument("--gen-length", type=int, default=2048)
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--num-shards", type=int, default=1)
+    ap.add_argument("--limit", type=int, default=0, help="max questions in this shard (0 = all)")
+    ap.add_argument("--out", default="runs/gsm8k/shard0.jsonl")
+    args = ap.parse_args()
+    if args.summarize:
+        summarize(args.summarize)
+    else:
+        run(args)
+
+
+if __name__ == "__main__":
+    main()

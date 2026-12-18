@@ -30,8 +30,10 @@ cd "$WORK/dlmcw/repo"
 bash scripts/tacc/setup_env.sh
 # 2. on a login node (needs internet)
 bash scripts/tacc/download_hf.sh
+bash scripts/tacc/download_data.sh
 # 3. compute node
 sbatch scripts/tacc/env_check.slurm
+sbatch scripts/tacc/gsm8k_clean.slurm   # unwatermarked GSM8K baseline, editing on and off
 ```
 
 GPU jobs run one independent process per GPU (`start_worker` / `wait_workers` in `scripts/tacc/tacc_env.sh`).
