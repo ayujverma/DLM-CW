@@ -15,6 +15,10 @@ fix wrong answers, and whether they erase a keyed watermark when they do. Model:
   `generate` passes a 0/1 mask that attention adds rather than applies; `hf_mask=True` reproduces it), and
   runs the sampler with the model card's quality
   settings (threshold 0.7, editing 0.5).
+- `dlmcw.gsm8k`, `dlmcw.code`: GSM8K answer checking, and HumanEval+ / MBPP+ (EvalPlus) grading by running
+  the answer against the canonical solution on every test input in a separate, time-limited process.
+- `scripts/evaluate.py --task {gsm8k,humaneval,mbpp}`: one JSON line per (problem, condition), resumable;
+  `--summarize` prints accuracy, edits, repeats and detection rates per condition.
 
 ## Local setup (Mac or Linux)
 
@@ -36,7 +40,8 @@ bash scripts/tacc/download_data.sh
 # 3. compute node
 sbatch scripts/tacc/env_check.slurm
 sbatch scripts/tacc/smoke.slurm         # 5-question smoke test on H100 + float32 mask check
-sbatch scripts/tacc/gsm8k_clean.slurm   # unwatermarked GSM8K baseline, editing on and off
+sbatch scripts/tacc/eval.slurm                 # unwatermarked GSM8K baseline, editing on and off
+TASK=humaneval sbatch scripts/tacc/eval.slurm  # same on HumanEval+ (TASK=mbpp for MBPP+)
 ```
 
 GPU jobs run one independent process per GPU (`start_worker` / `wait_workers` in `scripts/tacc/tacc_env.sh`).

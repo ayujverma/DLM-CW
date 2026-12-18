@@ -1,0 +1,48 @@
+#!/bin/bash
+#SBATCH -J dlmcw-eval
+#SBATCH -A ASC26098
+#SBATCH -p gpu-h100
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH -t 12:00:00
+#SBATCH -o runs/slurm/%x-%j.out
+#SBATCH --no-requeue
+#
+# RUNS ON: Lonestar6 gpu-h100 node. LLaDA2.1-mini on one benchmark, one shard per H100.
+#   TASK        gsm8k (1,319 questions), humaneval (164 HumanEval+) or mbpp (368 MBPP+). Default gsm8k.
+#   CONDITIONS  comma-separated, see scripts/evaluate.py. Default: unwatermarked greedy with editing on
+#               (model card quality mode) and off, plus editing on with the model's own 0/1 mask.
+# Submit from $WORK/dlmcw/repo:
+#   sbatch scripts/tacc/eval.slurm
+#   TASK=humaneval sbatch scripts/tacc/eval.slurm
+# Rerunning with the same OUT (OUT=... sbatch ...) resumes where it stopped.
+
+source "$SLURM_SUBMIT_DIR/scripts/tacc/tacc_env.sh"
+require_job
+enter_repo
+
+TASK=${TASK:-gsm8k}
+CONDITIONS=${CONDITIONS:-clean_on,clean_off,clean_on_hfmask}
+case "$TASK" in
+    gsm8k) DATA=$DLMCW_DATA/gsm8k_test.jsonl ;;
+    humaneval) DATA=$DLMCW_DATA/HumanEvalPlus.jsonl.gz ;;
+    mbpp) DATA=$DLMCW_DATA/MbppPlus.jsonl.gz ;;
+    *) die "TASK must be gsm8k, humaneval or mbpp, got $TASK" ;;
+esac
+[[ -f "$DATA" ]] || die "missing $DATA: run scripts/tacc/download_data.sh on a login node first"
+
+OUT=${OUT:-$DLMCW_RESULTS/$TASK/$SLURM_JOB_ID}
+mkdir -p "$OUT"
+echo "TASK=$TASK CONDITIONS=$CONDITIONS OUT=$OUT"
+check_gpus "$OUT/gpu_inventory.txt"
+stage_model
+
+for gpu in $(seq 0 $((DLMCW_GPUS_PER_NODE - 1))); do
+    start_worker "$gpu" "$OUT/shard$gpu.log" "$DLMCW_PY" scripts/evaluate.py \
+        --model-dir "$MODEL_PATH" --device cuda --task "$TASK" --data "$DATA" --conditions "$CONDITIONS" \
+        --shard "$gpu" --num-shards "$DLMCW_GPUS_PER_NODE" --out "$OUT/shard$gpu.jsonl"
+done
+wait_workers
+
+"$DLMCW_PY" scripts/evaluate.py --summarize "$OUT"/shard*.jsonl | tee "$OUT/summary.md"
+echo "EVAL DONE: $TASK $OUT"

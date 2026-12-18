@@ -1,4 +1,8 @@
-"""Run LLaDA2.1-mini on GSM8K test questions and write one JSON line per (question, condition).
+"""Run LLaDA2.1-mini on a benchmark and write one JSON line per (problem, condition).
+
+Tasks: gsm8k (1,319 test questions, answer checked against the gold number), humaneval (164 HumanEval+
+problems) and mbpp (368 MBPP+ problems). Code is graded by running it on the EvalPlus test inputs: `correct`
+means it passes base and plus tests, `correct_base` the original tests only.
 
 Conditions (each with editing off and on; "on" is the model card's quality mode):
   clean_off / clean_on    greedy
@@ -10,8 +14,9 @@ Conditions (each with editing off and on; "on" is the model card's quality mode)
 
 Shard with --shard/--num-shards to run one process per GPU. Reruns skip rows already in --out.
 
-  python scripts/eval_gsm8k.py --conditions clean_on,clean_off --out runs/gsm8k/shard0.jsonl
-  python scripts/eval_gsm8k.py --summarize runs/gsm8k/*.jsonl
+  python scripts/evaluate.py --task gsm8k --conditions clean_on,clean_off      # -> runs/gsm8k/shard0.jsonl
+  python scripts/evaluate.py --task humaneval --conditions wm_off,wm_on --limit 5
+  python scripts/evaluate.py --summarize runs/gsm8k/*.jsonl
 """
 
 from __future__ import annotations
@@ -24,10 +29,12 @@ from collections import defaultdict
 from dataclasses import astuple
 from pathlib import Path
 
-from dlmcw.gsm8k import PROMPT_SUFFIX, is_correct, load_test
+from dlmcw import code, gsm8k
 from dlmcw.llada import MODEL_ID, LLaDA21
 from dlmcw.watermark import score_tokens
 
+DEFAULT_DATA = {"gsm8k": "data/gsm8k_test.jsonl", "humaneval": "data/HumanEvalPlus.jsonl.gz",
+                "mbpp": "data/MbppPlus.jsonl.gz"}
 CONDITIONS = {
     "clean_off": dict(editing=False),
     "clean_on": dict(editing=True),
@@ -41,6 +48,21 @@ CONDITIONS = {
 }
 
 
+def load_problems(task: str, path: str) -> list[dict]:
+    """Each problem has an id, a user prompt and a grade(text) -> dict of result fields."""
+    if task == "gsm8k":
+        return [{"id": i, "prompt": r["question"] + gsm8k.PROMPT_SUFFIX,
+                 "grade": lambda text, gold=r["answer"]: {"gold": gold, "correct": gsm8k.is_correct(text, gold)}}
+                for i, r in enumerate(gsm8k.load_test(path))]
+
+    def grade_code(text, t):
+        base, plus, reason = code.grade(text, t)
+        return {"correct": plus, "correct_base": base, "reason": reason}
+
+    return [{"id": t["id"], "prompt": t["prompt"], "grade": lambda text, t=t: grade_code(text, t)}
+            for t in code.load_tasks(task, path)]
+
+
 def run(args: argparse.Namespace) -> None:
     conditions = args.conditions.split(",")
     unknown = set(conditions) - set(CONDITIONS)
@@ -51,8 +73,8 @@ def run(args: argparse.Namespace) -> None:
     if keys["detect"] == keys["control"]:
         raise SystemExit("--key and --control-key must differ")
 
-    rows = load_test(args.gsm8k)
-    indices = [i for i in range(len(rows)) if i % args.num_shards == args.shard]
+    problems = load_problems(args.task, args.data)
+    indices = [i for i in range(len(problems)) if i % args.num_shards == args.shard]
     if args.limit:
         indices = indices[: args.limit]
 
@@ -66,7 +88,7 @@ def run(args: argparse.Namespace) -> None:
     vocab = llada.model.config.vocab_size
     with out.open("a") as f:
         for i in indices:
-            question = rows[i]["question"] + PROMPT_SUFFIX
+            problem = problems[i]
             for cond in conditions:
                 if (i, cond) in done:
                     continue
@@ -74,15 +96,16 @@ def run(args: argparse.Namespace) -> None:
                 if "key" in kw:
                     kw["key"] = keys[kw["key"]]
                 if "seed" in kw:
-                    kw["seed"] = args.seed * 100003 + i  # a different native draw for every question
+                    kw["seed"] = args.seed * 100003 + i  # a different native draw for every problem
                 t = time.time()
-                gen = llada.generate(question, gen_length=args.gen_length, **kw)
+                gen = llada.generate(problem["prompt"], gen_length=args.gen_length, **kw)
+                seconds = round(time.time() - t, 3)
                 text = llada.decode(gen.tokens)
                 rec = {
                     "index": i,
+                    "id": problem["id"],
                     "condition": cond,
-                    "gold": rows[i]["answer"],
-                    "correct": is_correct(text, rows[i]["answer"]),
+                    **problem["grade"](text),
                     "n_tokens": len(gen.tokens),
                     "hit_eos": gen.hit_eos,
                     "n_forward": gen.n_forward,
@@ -91,13 +114,13 @@ def run(args: argparse.Namespace) -> None:
                     # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
                     "edits": [list(astuple(e)) for e in gen.edits],
                     "p_value": score_tokens(gen.tokens, key, vocab).p_value,
-                    "seconds": round(time.time() - t, 3),
+                    "seconds": seconds,
                     "tokens": gen.tokens,
                     "text": text,
                 }
                 f.write(json.dumps(rec) + "\n")
                 f.flush()
-                print(f"{i} {cond} correct={rec['correct']} edits={len(gen.edits)} "
+                print(f"{problem['id']} {cond} correct={rec['correct']} edits={len(gen.edits)} "
                       f"fwd={gen.n_forward} {rec['seconds']:.1f}s", flush=True)
 
 
@@ -106,14 +129,15 @@ def summarize(paths: list[str]) -> None:
     for p in paths:
         for r in map(json.loads, Path(p).read_text().splitlines()):
             by_cond[r["condition"]].append(r)
-    print("| condition | n | accuracy | 95% CI | no EOS | visible edits | repeats | mean fwd | p<0.01 | s/question |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| condition | n | accuracy | 95% CI | base | no EOS | visible edits | repeats | mean fwd | p<0.01 | s/problem |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for cond, rs in by_cond.items():
         n = len(rs)
         acc = sum(r["correct"] for r in rs) / n
         half = 1.96 * math.sqrt(acc * (1 - acc) / n)
+        base = f"{100 * sum(r['correct_base'] for r in rs) / n:.2f}" if "correct_base" in rs[0] else "-"
         print(
-            f"| {cond} | {n} | {100 * acc:.2f} | ±{100 * half:.2f} | {sum(not r['hit_eos'] for r in rs)} | "
+            f"| {cond} | {n} | {100 * acc:.2f} | ±{100 * half:.2f} | {base} | {sum(not r['hit_eos'] for r in rs)} | "
             f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['repeats'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
             f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r['seconds'] for r in rs) / n:.1f} |"
         )
@@ -125,7 +149,8 @@ def main() -> None:
     ap.add_argument("--model-dir", default=MODEL_ID)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--dtype", default="auto")
-    ap.add_argument("--gsm8k", default="data/gsm8k_test.jsonl")
+    ap.add_argument("--task", choices=["gsm8k", "humaneval", "mbpp"], default="gsm8k")
+    ap.add_argument("--data", help="task data file; downloaded there if missing (default: data/<official name>)")
     ap.add_argument("--conditions", default="clean_on,clean_off")
     ap.add_argument("--key", default="wm-key-0", help="detection key; p_value is always scored with it")
     ap.add_argument("--control-key", default="control-key-0")
@@ -133,9 +158,11 @@ def main() -> None:
     ap.add_argument("--gen-length", type=int, default=2048)
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
-    ap.add_argument("--limit", type=int, default=0, help="max questions in this shard (0 = all)")
-    ap.add_argument("--out", default="runs/gsm8k/shard0.jsonl")
+    ap.add_argument("--limit", type=int, default=0, help="max problems in this shard (0 = all)")
+    ap.add_argument("--out", help="JSONL to append to (default: runs/<task>/shard<shard>.jsonl)")
     args = ap.parse_args()
+    args.data = args.data or DEFAULT_DATA[args.task]
+    args.out = args.out or f"runs/{args.task}/shard{args.shard}.jsonl"
     if args.summarize:
         summarize(args.summarize)
     else:
