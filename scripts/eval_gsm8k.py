@@ -1,8 +1,10 @@
 """Run LLaDA2.1-mini on GSM8K test questions and write one JSON line per (question, condition).
 
-Conditions:
-  clean_off  greedy, editing off          clean_on  greedy, editing on (model card quality mode)
-  wm_off     watermarked T=1, editing off  wm_on     watermarked T=1, editing on
+Conditions (each with editing off and on; "on" is the model card's quality mode):
+  clean_off / clean_on    greedy
+  native_off / native_on  T=1, fresh multinomial noise every step (seeded), as the model's own sampler
+  ctrl_off / ctrl_on      T=1, keyed Gumbel noise fixed per position, with a control key never detected
+  wm_off / wm_on          T=1, keyed Gumbel noise with the detection key
   clean_on_hfmask  as clean_on, but with the 0/1 mask the model's own generate passes (earlier blocks
                    can see the current one); for comparison with numbers produced by that generate
 
@@ -19,6 +21,7 @@ import json
 import math
 import time
 from collections import defaultdict
+from dataclasses import astuple
 from pathlib import Path
 
 from dlmcw.gsm8k import PROMPT_SUFFIX, is_correct, load_test
@@ -28,8 +31,12 @@ from dlmcw.watermark import score_tokens
 CONDITIONS = {
     "clean_off": dict(editing=False),
     "clean_on": dict(editing=True),
-    "wm_off": dict(editing=False, temperature=1.0),
-    "wm_on": dict(editing=True, temperature=1.0),
+    "native_off": dict(editing=False, temperature=1.0, seed=0),
+    "native_on": dict(editing=True, temperature=1.0, seed=0),
+    "ctrl_off": dict(editing=False, temperature=1.0, key="control"),
+    "ctrl_on": dict(editing=True, temperature=1.0, key="control"),
+    "wm_off": dict(editing=False, temperature=1.0, key="detect"),
+    "wm_on": dict(editing=True, temperature=1.0, key="detect"),
     "clean_on_hfmask": dict(editing=True, hf_mask=True),
 }
 
@@ -40,6 +47,9 @@ def run(args: argparse.Namespace) -> None:
     if unknown:
         raise SystemExit(f"unknown conditions {sorted(unknown)}; choose from {list(CONDITIONS)}")
     key = args.key.encode()
+    keys = {"detect": key, "control": args.control_key.encode()}
+    if keys["detect"] == keys["control"]:
+        raise SystemExit("--key and --control-key must differ")
 
     rows = load_test(args.gsm8k)
     indices = [i for i in range(len(rows)) if i % args.num_shards == args.shard]
@@ -61,8 +71,10 @@ def run(args: argparse.Namespace) -> None:
                 if (i, cond) in done:
                     continue
                 kw = dict(CONDITIONS[cond])
-                if "temperature" in kw:
-                    kw["key"] = key
+                if "key" in kw:
+                    kw["key"] = keys[kw["key"]]
+                if "seed" in kw:
+                    kw["seed"] = args.seed * 100003 + i  # a different native draw for every question
                 t = time.time()
                 gen = llada.generate(question, gen_length=args.gen_length, **kw)
                 text = llada.decode(gen.tokens)
@@ -74,7 +86,9 @@ def run(args: argparse.Namespace) -> None:
                     "n_tokens": len(gen.tokens),
                     "hit_eos": gen.hit_eos,
                     "n_forward": gen.n_forward,
-                    "edits": [[e.position, e.old, e.new, e.forward] for e in gen.edits],
+                    "n_visible_edits": len(gen.visible_edits),
+                    # position, old, new, forward, old_probability, new_probability, entropy, post_refinement
+                    "edits": [list(astuple(e)) for e in gen.edits],
                     "p_value": score_tokens(gen.tokens, key, vocab).p_value,
                     "seconds": round(time.time() - t, 3),
                     "tokens": gen.tokens,
@@ -91,7 +105,7 @@ def summarize(paths: list[str]) -> None:
     for p in paths:
         for r in map(json.loads, Path(p).read_text().splitlines()):
             by_cond[r["condition"]].append(r)
-    print("| condition | n | accuracy | 95% CI | no EOS | mean edits | mean fwd | p<0.01 | s/question |")
+    print("| condition | n | accuracy | 95% CI | no EOS | visible edits | mean fwd | p<0.01 | s/question |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for cond, rs in by_cond.items():
         n = len(rs)
@@ -99,7 +113,7 @@ def summarize(paths: list[str]) -> None:
         half = 1.96 * math.sqrt(acc * (1 - acc) / n)
         print(
             f"| {cond} | {n} | {100 * acc:.2f} | ±{100 * half:.2f} | {sum(not r['hit_eos'] for r in rs)} | "
-            f"{sum(len(r['edits']) for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
+            f"{sum(r['n_visible_edits'] for r in rs) / n:.2f} | {sum(r['n_forward'] for r in rs) / n:.1f} | "
             f"{sum(r['p_value'] < 0.01 for r in rs) / n:.3f} | {sum(r['seconds'] for r in rs) / n:.1f} |"
         )
 
@@ -112,7 +126,9 @@ def main() -> None:
     ap.add_argument("--dtype", default="auto")
     ap.add_argument("--gsm8k", default="data/gsm8k_test.jsonl")
     ap.add_argument("--conditions", default="clean_on,clean_off")
-    ap.add_argument("--key", default="wm-key-0")
+    ap.add_argument("--key", default="wm-key-0", help="detection key; p_value is always scored with it")
+    ap.add_argument("--control-key", default="control-key-0")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gen-length", type=int, default=2048)
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
