@@ -29,6 +29,17 @@ used for detection is the control. `watermark_scope` says which decisions see th
     mirrors native sampling, which with thresholds of 0.5 or more is random only in fallback commits.
 With `threshold=1.0` every commit is a fallback commit, one token per step, so both scopes watermark
 every token, as in the published setting.
+  * "edit" (this repo's method): the block is drafted exactly as without a watermark (greedy, editing
+    on). Then the watermark is written by editing passes over the finished block: at each generated
+    position whose drafted token is a near-tie, the key chooses among the near-ties, tokens with at
+    least `near_tie` times the probability of the model's top choice there (Gumbel: an exact keyed sample from the model's distribution
+    restricted to them; green list: the near-tie with the highest logit plus bias). Elsewhere the text
+    is left alone. Swaps go in at non-adjacent positions, and the next pass checks them with the whole
+    block in view: if the model now wants to edit a token it was content with before (editing rule,
+    a token outside its near-ties), all of that pass's swaps are undone; a swapped token that is no
+    longer a near-tie is undone alone. Each position gets one decision. Both keys are per position, so
+    a swap doesn't change any other position's green list or noise. At most `mark_passes` forward
+    passes per block; the last one only checks.
 Batching (`generate_batch`) runs many sequences through one forward pass per step. Each sequence keeps
 its own state and makes the same decisions as `generate` would on the same logits; only the forward pass
 is shared, so results can differ from `generate` by floating-point rounding in the model, not by logic.
@@ -68,12 +79,24 @@ class Edit:
     post_refinement: bool  # True if the block had no masks left (editing-only pass)
 
 
+@dataclass(frozen=True)
+class Swap:
+    """A watermark swap of scope "edit"."""
+
+    position: int  # generated position
+    old: int  # the drafted token
+    new: int  # the key's choice among the near-ties
+    forward: int  # the pass that made the swap
+    kept: bool  # False if the next pass undid it
+
+
 @dataclass
 class Generation:
     tokens: list[int]  # generated tokens, up to and excluding the first EOS
     hit_eos: bool
     n_forward: int
     edits: list[Edit] = field(default_factory=list)  # every edit, including ones later cut off by EOS
+    swaps: list[Swap] = field(default_factory=list)  # scope "edit" only
 
     @property
     def visible_edits(self) -> list[Edit]:
@@ -143,6 +166,8 @@ class Decoder:
         kgw_gamma: float = 0.25,
         kgw_scheme: str = "position",
         watermark_scope: str = "fallback",
+        near_tie: float = 0.5,
+        mark_passes: int = 8,
     ):
         if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
             raise ValueError(f"prompt_ids must have shape (1, n), got {tuple(prompt_ids.shape)}")
@@ -156,14 +181,21 @@ class Decoder:
             raise ValueError("threshold and editing_threshold must be in [0, 1]")
         if not math.isfinite(temperature) or temperature < 0:
             raise ValueError(f"temperature must be finite and >= 0, got {temperature}")
-        if temperature == 0 and (key is not None or seed is not None):
+        if temperature == 0 and ((key is not None and watermark_scope != "edit") or seed is not None):
             raise ValueError("greedy decoding (temperature 0) takes neither a key nor a seed")
         if temperature > 0 and (key is None) == (seed is None):
             raise ValueError("temperature > 0 needs exactly one of key (keyed Gumbel) or seed (multinomial)")
         if kgw_key is not None and (temperature != 0 or not math.isfinite(kgw_delta) or not 0 < kgw_gamma < 1):
             raise ValueError("kgw_key needs greedy decoding, a finite kgw_delta and 0 < kgw_gamma < 1")
-        if kgw_scheme not in ("position", "prev") or watermark_scope not in ("all", "fallback"):
+        if kgw_scheme not in ("position", "prev") or watermark_scope not in ("all", "fallback", "edit"):
             raise ValueError(f"unknown kgw_scheme {kgw_scheme!r} or watermark_scope {watermark_scope!r}")
+        if watermark_scope == "edit":
+            if (key is None) == (kgw_key is None) or temperature != 0 or editing_threshold is None:
+                raise ValueError('watermark_scope "edit" needs one of key or kgw_key, temperature 0 and editing on')
+            if kgw_key is not None and kgw_scheme != "position":
+                raise ValueError('watermark_scope "edit" needs kgw_scheme "position" (a swap would change "prev" lists)')
+            if not 0 < near_tie <= 1 or mark_passes < 2:
+                raise ValueError("need 0 < near_tie <= 1 and mark_passes >= 2")
         self.mask_id, self.eos_id = mask_id, eos_id
         self.gen_length, self.block_length = gen_length, block_length
         self.threshold, self.editing_threshold, self.max_post_steps = threshold, editing_threshold, max_post_steps
@@ -172,6 +204,9 @@ class Decoder:
         self.kgw_seed = prev_seed(kgw_key) if kgw_key is not None and kgw_scheme == "prev" else None
         self.watermarked = key is not None or kgw_key is not None
         self.watermark_scope = watermark_scope
+        self.near_tie, self.mark_passes = near_tie, mark_passes
+        self.marking = False  # scope "edit": the current block is drafted and is being watermarked
+        self.swaps: list[Swap] = []
 
         self.device = device = prompt_ids.device
         self.n_prompt = n_prompt = prompt_ids.shape[1]
@@ -195,6 +230,12 @@ class Decoder:
         self.post_steps = 0
 
     def _end_block(self) -> None:
+        """The block's draft is finished: watermark it (scope "edit"), else go on."""
+        if self.watermark_scope == "edit" and self._start_marking():
+            return
+        self._finish_block()
+
+    def _finish_block(self) -> None:
         generated = self.x[self.n_prompt : self.end]
         if (not (generated == self.mask_id).any() and (generated == self.eos_id).any()) or self.b + 1 == self.num_blocks:
             self.done = True
@@ -203,7 +244,7 @@ class Decoder:
 
     def _next_forward(self) -> None:
         """The loop-top check (count refinement-only passes), ending blocks until a forward pass is due."""
-        while not self.done:
+        while not self.done and not self.marking:
             if not (self.block == self.mask_id).any():
                 self.post_steps += 1
             if self.post_steps <= self.max_post_steps:
@@ -218,10 +259,18 @@ class Decoder:
         active = block == mask_id
         logits = logits.index_fill(-1, torch.tensor([mask_id], device=logits.device), -torch.inf)
         self.n_forward += 1
+        if self.marking:
+            if self._mark(logits):
+                self.marking = False
+                self._finish_block()
+            self._next_forward()
+            return
         vocab = logits.shape[-1]
-        if self.key is not None and self.noise is None:
-            self.noise = gumbel_noise(self.key, self.gen_pos, vocab).to(logits.device)
-        if self.kgw_key is None:
+        if self.watermark_scope == "edit":  # the draft is the unwatermarked one
+            tok, tok_prob, tok_probs = propose(logits, temperature)
+        elif self.kgw_key is None:
+            if self.key is not None and self.noise is None:
+                self.noise = gumbel_noise(self.key, self.gen_pos, vocab).to(logits.device)
             tok, tok_prob, tok_probs = propose(logits, temperature, self.noise, self.rng)
         else:
             if self.kgw_seed is not None:  # depends on the current block, so recomputed every step
@@ -233,7 +282,7 @@ class Decoder:
                 bias = self.kgw_delta * self.green
             tok, tok_prob, tok_probs = propose(logits + bias.to(logits.dtype), temperature, None, self.rng)
 
-        if not self.watermarked or self.watermark_scope == "all":  # decide by the proposal itself
+        if not self.watermarked or self.watermark_scope != "fallback":  # decide by the proposal itself
             write, prob, probs = tok, tok_prob, tok_probs
         else:  # greedy decisions on the model's own distribution; the watermark only picks fallback tokens
             probs = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
@@ -268,11 +317,84 @@ class Decoder:
             self._end_block()
         self._next_forward()
 
+    def _start_marking(self) -> bool:
+        """Scope "edit": set up watermarking of the drafted block. False if it has no position to mark."""
+        gen_index = torch.arange(self.start, self.end, device=self.device) - self.n_prompt
+        eligible = ~self.in_prompt & (gen_index < self.gen_length)
+        eos = (self.block == self.eos_id).nonzero()
+        if len(eos):  # the answer ends here: leave EOS and everything after it alone
+            eligible[int(eos[0, 0]) :] = False
+        if not eligible.any():
+            return False
+        self.marking = True
+        self.undecided = eligible
+        self.swapped: tuple[torch.Tensor, torch.Tensor] | None = None  # (positions, drafted tokens) last pass
+        self.content: torch.Tensor | None = None  # positions the editor didn't want to change, last pass
+        self.mark_steps = 0
+        return True
+
+    def _mark(self, logits: torch.Tensor) -> bool:
+        """One watermarking pass over the drafted block (scope "edit"). True when the block is finished."""
+        block, vocab = self.block, logits.shape[-1]
+        probs = torch.softmax(logits.float(), dim=-1)
+        top_p, top = probs.max(dim=-1)
+        near = probs >= self.near_tie * top_p[:, None]
+        near[:, self.eos_id] = False  # a swap never ends or extends the answer
+        current_near = near.gather(1, block[:, None])[:, 0]
+        wants_edit = ~self.in_prompt & (top_p > self.editing_threshold) & (top != block) & ~current_near
+        self.mark_steps += 1
+
+        if self.swapped is not None:  # check the last pass's swaps in context
+            pos, drafted = self.swapped
+            self.swapped = None
+            swapped = torch.zeros_like(wants_edit)
+            swapped[pos] = True
+            if (wants_edit & self.content & ~swapped).any():
+                undo = torch.ones_like(pos, dtype=torch.bool)
+            else:
+                undo = ~current_near[pos]
+            for i, old, new, u in zip(pos.tolist(), drafted.tolist(), block[pos].tolist(), undo.tolist()):
+                self.swaps.append(Swap(self.start + i - self.n_prompt, old, new, self.n_forward - 1, not u))
+            block[pos[undo]] = drafted[undo]
+            if undo.any():  # these logits saw the undone swaps: decide nothing new on them
+                self.content = None
+                return self.mark_steps >= self.mark_passes
+        self.content = ~wants_edit
+        if self.mark_steps >= self.mark_passes:  # no pass left to check a new swap
+            return True
+
+        if self.key is not None:
+            if self.noise is None:
+                self.noise = gumbel_noise(self.key, self.gen_pos, vocab).to(logits.device)
+            score = torch.log(probs) + self.noise  # Gumbel-max: a keyed sample of probs restricted to `near`
+        else:
+            if self.green is None:
+                self.green = green_lists(self.kgw_key, self.gen_pos, vocab, self.kgw_gamma).to(logits.device)
+            score = logits.float() + self.kgw_delta * self.green
+        choice = torch.where(near, score, -torch.inf).argmax(dim=-1)
+        # Only where the drafted token is itself a near-tie: elsewhere the draft stays as the model left it.
+        change = self.undecided & current_near & (choice != block)
+        self.undecided &= change  # elsewhere the decision is made: keep the drafted token
+        picked, last = [], -2
+        for i in change.nonzero()[:, 0].tolist():  # no two neighbours in one pass
+            if i - last >= 2:
+                picked.append(i)
+                last = i
+        if not picked:
+            return True
+        pos = torch.tensor(picked, device=block.device)
+        self.swapped = (pos, block[pos].clone())
+        block[pos] = choice[pos]
+        self.undecided[pos] = False
+        return False
+
     def result(self) -> Generation:
         out = self.x[self.n_prompt : self.n_prompt + self.gen_length].tolist()
         hit_eos = self.eos_id in out
         tokens = out[: out.index(self.eos_id)] if hit_eos else out
-        return Generation(tokens=tokens, hit_eos=hit_eos, n_forward=self.n_forward, edits=self.edits)
+        return Generation(
+            tokens=tokens, hit_eos=hit_eos, n_forward=self.n_forward, edits=self.edits, swaps=self.swaps
+        )
 
 
 @torch.no_grad()
