@@ -253,3 +253,55 @@ def test_long_answers_are_read_in_chunks_with_the_same_result(answer, pass_, mon
     again = chunked.detect(x, [b"key-0", b"key-1"])
     for field in ("positions", "entropy", "free", "q", "matched"):
         assert np.allclose(getattr(again, field), getattr(marks, field), rtol=1e-6, atol=1e-9)
+
+
+def test_context_seeds_are_rebuilt_from_the_answer_alone(answer):
+    """The masked pass never rewrites a masked position's neighbours, so the detector rebuilds the noise from
+    the watermarked answer (also with EOS padding appended), and the answer matches T at every first-of-its-
+    context position, with p = prod q~."""
+    model, x0, n = answer
+    fp = make(model.rows, x0, n, pass_="masked")
+    edge = [VOCAB] + x0[N_PROMPT : N_PROMPT + n].tolist() + [VOCAB]
+    for key in (b"key-0", b"key-1", b"key-2"):
+        noise, ids, first = fp.context_noise(x0, key)
+        assert ids == [edge[i] * (VOCAB + 1) + edge[i + 2] for i in range(0, n, 2)]
+        assert not noise[1::2].any() and noise[0::2].abs().min() > 0
+        x = fp.watermark(x0, key, noise=noise)[0]
+        assert not torch.equal(x, x0)
+        wide = torch.cat([x, torch.full((BLOCK,), EOS_ID)])
+        for again in (fp.context_noise(x, key), make(model.rows, wide, n, pass_="masked").context_noise(wide, key)):
+            assert torch.equal(again[0], noise) and again[1] == ids and (again[2] == first).all()
+        marks = fp.detect(x, [key], [noise])
+        keep = marks.free & first
+        assert keep.any() and marks.matched[0][keep].all()
+        assert match_p(marks.q[keep], marks.matched[0][keep], np.random.default_rng(0)) == pytest.approx(np.prod(marks.q[keep]))
+    with pytest.raises(ValueError):
+        make(model.rows, x0, n, pass_="k2").context_noise(x0, b"key")
+
+
+def test_context_seeded_null_is_exact_once_each_context_counts_once(answer):
+    """Theorem 1 with context seeds: distinct contexts get independent noise, so on the native answer (no
+    context repeats) m_i ~ Bernoulli(q~_i) independently over 2000 keys. In a text that repeats a context, the
+    positions that share it share noise: their matches are correlated (the match count's variance is far
+    above sum q (1 - q)), and only the first counts."""
+    model, x0, n = answer
+    fp = make(model.rows, x0, n, pass_="masked")
+    keys = [f"null-{k}".encode() for k in range(2000)]
+    seeded = [fp.context_noise(x0, k) for k in keys]
+    assert seeded[0][2].all()
+    marks = fp.detect(x0, keys, [s[0] for s in seeded])
+    q, m = marks.q[marks.free], marks.matched[:, marks.free]
+    assert np.abs(m.mean(axis=0) - q).max() <= 4 * math.sqrt(0.25 / 2000)
+    assert m.sum(axis=1).var() == pytest.approx((q * (1 - q)).sum(), rel=0.15)
+    p = np.array([match_p(q, row, np.random.default_rng(i), n=2000) for i, row in enumerate(m[:400])])
+    assert (p <= 0.05).mean() <= 0.05 + 3 * math.sqrt(0.05 * 0.95 / 400)
+
+    repeated = x0.clone()
+    repeated[N_PROMPT : N_PROMPT + n] = torch.tensor([3, 4] * (n // 2) + [3] * (n % 2))
+    seeded = [fp.context_noise(repeated, k) for k in keys]
+    noise, ids, first = seeded[0]
+    assert first.tolist() == [True, True] + [False] * (len(ids) - 2)  # (start, 4), then (4, 4) throughout
+    assert all(torch.equal(noise[i], noise[2]) for i in range(4, n, 2))
+    marks = fp.detect(repeated, keys, [s[0] for s in seeded])
+    q, m = marks.q[marks.free], marks.matched[:, marks.free]
+    assert m.sum(axis=1).var() > 2 * (q * (1 - q)).sum()

@@ -8,7 +8,10 @@ whether the code still passes, whether polishing converges, and how strong the m
 Each (answer, setting) row holds the native answer under NULL_KEYS random keys (its p-values give the
 false-positive rate, and its match counts check Theorem 1: they should average sum q~(x_i)) and one entry per
 watermark key. Keys differ per answer, as keying the noise by the prompt would make them, so answers can be
-pooled (Fisher's method). Each watermarked answer is detected twice: on the same sequence shape as the
+pooled (Fisher's method). "masked-context" is the masked set with one key for every answer and noise seeded by
+each masked position's two neighbours (FixedPoint.context_noise), which a detector rebuilds from the key and the
+answer alone; positions with the same neighbours count once, within an answer and across pooled answers, which
+keeps the null exact. Each watermarked answer is detected twice: on the same sequence shape as the
 watermark pass, and with one more block of EOS appended, which leaves the text alone but changes the bf16
 arithmetic, as a detector on other hardware or in another batch would. Reruns skip rows already in --out.
 """
@@ -27,18 +30,21 @@ import torch
 
 from dlmcw import capacity
 from dlmcw.detectors import fisher, match_p
-from dlmcw.fixed_point import FixedPoint, Marks
+from dlmcw.fixed_point import FixedPoint, Marks, first_of_each
 from dlmcw.llada import MODEL_ID, QUALITY, LLaDA21
 from dlmcw.watermark import gumbel_noise
 from evaluate import DEFAULT_DATA, load_problems
 
-SETTINGS = [("masked", 0.7), ("masked", 1.0), ("masked", 1.3), ("k2", 1.0), ("k2", 1.3), ("k1", 1.0)]
+SETTINGS = [("masked", 0.7), ("masked", 1.0), ("masked", 1.3), ("masked-context", 1.0), ("k2", 1.0), ("k2", 1.3),
+            ("k1", 1.0)]
 MIN_PROB = 1e-3
 NULL_KEYS = 4
 
 
-def evidence(marks: Marks, k: int, rng: np.random.Generator) -> dict:
-    q, m = marks.q[marks.free], marks.matched[k][marks.free]
+def evidence(marks: Marks, k: int, rng: np.random.Generator, first: np.ndarray | None = None) -> dict:
+    """The match test at the positions that carry the mark (with context seeds: the first of each context)."""
+    keep = marks.free if first is None else marks.free & first
+    q, m = marks.q[keep], marks.matched[k][keep]
     return {"p": match_p(q, m, rng), "matched": int(m.sum()), "free": int(len(q)),
             "bits": round(float(-np.log2(q[m]).sum()), 4)}
 
@@ -76,26 +82,45 @@ def run(args: argparse.Namespace) -> None:
             noise = {k: gumbel_noise(k, list(range(n)), vocab) for k in null_keys + keys}  # on the CPU, shared
             for pass_, tau in settings:
                 t0 = time.time()
+                context = pass_ == "masked-context"
                 kw = dict(vocab_size=vocab, mask_id=llada.mask_id, eos_id=llada.eos_id, block_length=block,
-                          pass_=pass_, tau=tau, min_prob=MIN_PROB, device=x0.device)
+                          pass_="masked" if context else pass_, tau=tau, min_prob=MIN_PROB, device=x0.device)
                 fp = FixedPoint(llada.forward_rows, len(x0), n_prompt, n, **kw)
                 other_shape = FixedPoint(llada.forward_rows, len(x0) + block, n_prompt, n, **kw)
                 rng = np.random.default_rng(zlib.crc32(f"{r['index']}/{pass_}/{tau}".encode()))
-                null = fp.detect(x0, null_keys, [noise[k] for k in null_keys])
-                nulls = [evidence(null, j, rng) for j in range(NULL_KEYS)]
+                if context:  # one key for every answer; the detector rebuilds the noise from the text it reads
+                    nk = [f"null-context-{j}".encode() for j in range(NULL_KEYS)]
+                    wk = [f"fp-context-{k}".encode() for k in range(args.keys)]
+                    seeded = {k: fp.context_noise(x0, k) for k in nk + wk}
+                    nz, first = {k: s[0] for k, s in seeded.items()}, seeded[nk[0]][2]
+                else:
+                    nk, wk, nz, first = null_keys, keys, noise, None
+                null = fp.detect(x0, nk, [nz[k] for k in nk])
+                nulls = [evidence(null, j, rng, first) for j in range(NULL_KEYS)]
                 marked = []
-                for k, key in enumerate(keys):
-                    x, sweeps, converged = fp.watermark(x0, key, noise=noise[key])
+                for k, key in enumerate(wk):
+                    x, sweeps, converged = fp.watermark(x0, key, noise=nz[key])
                     tokens = x[n_prompt : n_prompt + n].tolist()
-                    same = evidence(fp.detect(x, [key], [noise[key]]), 0, rng)
-                    shape = evidence(other_shape.detect(torch.cat([x, eos_block]), [key], [noise[key]]), 0, rng)
+                    wide = torch.cat([x, eos_block])
+                    if context:
+                        same_nz, ids, same_first = fp.context_noise(x, key)
+                        wide_nz, _, wide_first = other_shape.context_noise(wide, key)
+                    else:
+                        same_nz, same_first, wide_nz, wide_first = nz[key], None, nz[key], None
+                    marks = fp.detect(x, [key], [same_nz])
+                    same = evidence(marks, 0, rng, same_first)
+                    shape = evidence(other_shape.detect(wide, [key], [wide_nz]), 0, rng, wide_first)
                     marked.append({"key": k, "sweeps": sweeps, "converged": converged,
                                    "changed": sum(a != b for a, b in zip(tokens, r["tokens"])),
                                    "correct": problem["grade"](llada.decode(tokens))["correct"], **same,
                                    "p_other_shape": shape["p"], "matched_other_shape": shape["matched"]})
+                    if context:  # (context id, q~, matched) of the marks, to pool answers counting each id once
+                        marked[-1]["pool"] = [[ids[j], float(f"{marks.q[j]:.7g}"), int(marks.matched[0, j])]
+                                              for j in np.flatnonzero(marks.free & same_first)]
+                keep = null.free if first is None else null.free & first
                 rec = {"index": r["index"], "id": r["id"], "pass": pass_, "tau": tau, "native_correct": r["correct"],
                        "n_tokens": n, "null_p": [e["p"] for e in nulls], "null_matched": [e["matched"] for e in nulls],
-                       "null_expected": round(float(null.q[null.free].sum()), 4), "marked": marked,
+                       "null_expected": round(float(null.q[keep].sum()), 4), "marked": marked,
                        "seconds": round(time.time() - t0, 3)}
                 f.write(json.dumps(rec) + "\n")
                 f.flush()
@@ -103,6 +128,17 @@ def run(args: argparse.Namespace) -> None:
                     f"sweeps {m['sweeps']}{'' if m['converged'] else '!'} changed {m['changed']} correct {m['correct']} "
                     f"{m['bits']:.1f} bits p={m['p']:.2g} (other shape {m['p_other_shape']:.2g})" for m in marked)
                     + f" {rec['seconds']:.0f}s", flush=True)
+
+
+def pooled_p(rs: list[dict], group, context: bool, rng: np.random.Generator) -> float:
+    """One p-value for a group of answers. Keys per answer: Fisher's method over one random key each. One key
+    for every answer (context seeds): the match test over all their marks, each context id counted once."""
+    if not context:
+        return fisher([rs[i]["marked"][rng.integers(len(rs[i]["marked"]))]["p"] for i in group])
+    k = rng.integers(len(rs[group[0]]["marked"]))
+    pool = [e for i in group for e in rs[i]["marked"][k]["pool"]]
+    keep = first_of_each([e[0] for e in pool])
+    return match_p(np.array([e[1] for e in pool])[keep], np.array([e[2] for e in pool], dtype=bool)[keep], rng, n=2000)
 
 
 def summarize(paths: list[str], seed: int) -> None:
@@ -132,7 +168,8 @@ def summarize(paths: list[str], seed: int) -> None:
               f"{pct(statistics.mean(m['converged'] for m in ms))} | {statistics.mean(m['sweeps'] for m in ms):.2f} |")
         table.append((pass_, tau, rs, ms))
     print("\nDetection: TPR at 1% / 5% FPR per answer, exact null (dlmcw.detectors.match_p); pooled answers by Fisher's\n"
-          "method; the null rows are the native answers under random keys.\n")
+          "method (masked-context: one match test over their marks, each context once); the null rows are the native\n"
+          "answers under random keys.\n")
     print("| pass | tau | bits mean / median | TPR@1 / @5 | TPR@1, other shape | matches kept, other shape | "
           "pooled 3 / 5 / 8: TPR@1 | null FPR@1 / @5 | null matches: observed / expected | correct and detected@1 |")
     print("| --- | ---: |" + " ---: |" * 8)
@@ -145,8 +182,8 @@ def summarize(paths: list[str], seed: int) -> None:
             if len(rs) < size:
                 pooled.append("-")
                 continue
-            hits = [fisher([rs[i]["marked"][rng.integers(len(rs[i]["marked"]))]["p"]
-                            for i in rng.choice(len(rs), size, replace=False)]) <= 0.01 for _ in range(2000)]
+            hits = [pooled_p(rs, rng.choice(len(rs), size, replace=False), pass_ == "masked-context", rng) <= 0.01
+                    for _ in range(2000)]
             pooled.append(pct(np.mean(hits)))
         null = np.array([q for r in rs for q in r["null_p"]])
         observed = statistics.mean(m for r in rs for m in r["null_matched"])

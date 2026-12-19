@@ -14,6 +14,8 @@ carry no mark. The passes (`pass_`):
     neighbours never change together, until a whole sweep changes nothing (x = T(x)) or max_sweeps run out.
   * "k1": as k2 but nothing is masked, so each position also reads its own token (LLaDA's editor's view).
     T may then have no fixed point; the polish stops unconverged.
+The noise is keyed by answer position; for the masked pass it can instead be seeded by each masked position's
+two neighbours (`context_noise`), so a detector needs only the key and the answer, not the prompt.
 This prototype watermarks a finished answer; the method would do it as decoding finishes each block.
 
 The detector recomputes q and T on the final text. At the positions with two or more candidates, m_i =
@@ -47,6 +49,15 @@ class Marks:
     free: np.ndarray  # carries the mark: two or more candidates (and top probability <= gate)
     q: np.ndarray  # q~_i(x_i); 0 where x_i is not a candidate
     matched: np.ndarray  # (keys, positions): x_i == T(x)_i
+
+
+def first_of_each(ids: list[int]) -> np.ndarray:
+    """Whether each id is the first of its value in the list."""
+    first, seen = np.zeros(len(ids), dtype=bool), set()
+    for j, c in enumerate(ids):
+        first[j] = c not in seen
+        seen.add(c)
+    return first
 
 
 class FixedPoint:
@@ -94,6 +105,23 @@ class FixedPoint:
 
     def noise(self, key: bytes) -> torch.Tensor:
         return gumbel_noise(key, list(range(self.n_tokens)), self.vocab_size).to(self.attn.device)
+
+    def context_noise(self, x: torch.Tensor, key: bytes) -> tuple[torch.Tensor, list[int], np.ndarray]:
+        """Noise for the masked pass seeded by each masked position's two neighbours in the answer instead of
+        by its position (vocab_size stands for the answer's start and end). The pass never rewrites those
+        neighbours, so a detector that has only the key and the answer rebuilds the same noise. Returns the
+        noise over answer rows (on the CPU, zero outside the masked class), the context id of each class
+        position, and whether it is the first of its id in the answer: positions with the same id share noise,
+        so only first ones are independent marks; pooled answers count each id once too (first_of_each)."""
+        if self.pass_ != "masked":
+            raise ValueError("context seeds need the masked pass, which never rewrites a masked position's neighbours")
+        v = self.vocab_size
+        edge = [v] + x[self.n_prompt : self.n_prompt + self.n_tokens].tolist() + [v]
+        rows = (self.classes[0] - self.n_prompt).tolist()
+        ids = [edge[i] * (v + 1) + edge[i + 2] for i in rows]  # answer positions i - 1 and i + 1
+        noise = torch.zeros(self.n_tokens, v)
+        noise[rows] = gumbel_noise(key + b"/context", ids, v)
+        return noise, ids, first_of_each(ids)
 
     def _noise_at(self, noise: torch.Tensor, rows: torch.Tensor, device: torch.device) -> torch.Tensor:
         return noise[(rows - self.n_prompt).to(noise.device)].to(device)

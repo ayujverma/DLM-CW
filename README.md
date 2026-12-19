@@ -34,8 +34,9 @@ fix wrong answers, and whether they erase a keyed watermark when they do. Model:
   forward passes over native answers (the watermark-design doc's go/no-go test).
 - `dlmcw.fixed_point`: the masked-set watermark (mask every second answer position, fill it once from the
   model with keyed Gumbel noise; the detector masks the same positions and replays it) and the iterative fixed
-  point, with the final-context match detector. `scripts/fixed_point_probe.py` watermarks native answers,
-  grades them and detects them.
+  point, with the final-context match detector. The masked set can seed its noise from each masked position's
+  two neighbours instead of its position, so a detector needs only the key and the answer.
+  `scripts/fixed_point_probe.py` watermarks native answers, grades them and detects them.
 - `dlmcw.detectors`, `scripts/stage_a.py`: Stage A, four detectors on the same Gumbel answers (plain,
   entropy-weighted, final-context match, and an oracle that knows the generation-time probabilities), each
   with an exact per-text null.
