@@ -3,7 +3,7 @@ import torch
 
 from conftest import EOS_ID, MASK_ID, VOCAB
 from dlmcw.kgw import green_lists
-from dlmcw.sampler import block_attention_mask, generate
+from dlmcw.sampler import Decoder, block_attention_mask, generate, self_correct
 from dlmcw.watermark import gumbel_noise, score_tokens
 
 KEY = b"sampler-key"
@@ -245,3 +245,107 @@ def test_scope_commit_editor_ignores_the_green_list():
         assert [(e.position, e.old, e.new) for e in blind.edits] == ([(1, 2, 1)] if to_two else [])
         swapped += to_two
     assert 30 < swapped < 85  # about 0.25 * 0.75 of 300 keys
+
+
+@pytest.mark.parametrize("settings", [
+    dict(),  # greedy
+    dict(editing_threshold=0.0, max_post_steps=3),  # greedy, edits nearly every pass
+    dict(temperature=1.0, seed=3),
+    dict(temperature=1.0, key=b"wm"),  # scope fallback
+    dict(temperature=1.0, key=b"wm", watermark_scope="all"),
+    dict(temperature=1.0, key=b"wm", watermark_scope="all", editing_threshold=0.0, max_post_steps=3),
+    dict(temperature=1.0, key=b"wm", watermark_scope="commit", editing_threshold=0.0, max_post_steps=3),
+])
+def test_token_probs_replay_each_tokens_last_write(tiny_model, prompt, settings):
+    """Drive the decoder pass by pass and re-derive, for every token, the probability it had in the pass that
+    last wrote it (no KGW bias here, so every decision uses softmax(logits / T)), and whether that write was a
+    keyed decision: every write in scope "all", commits in "commit", fallback commits in "fallback". A keyed
+    token is the Gumbel argmax of that pass, which is what an oracle detector relies on."""
+    temperature, key, scope = settings.get("temperature", 0.0), settings.get("key"), settings.get("watermark_scope", "fallback")
+    dec = Decoder(prompt, mask_id=MASK_ID, eos_id=EOS_ID, gen_length=40, block_length=8, **settings)
+    attn, pos = block_attention_mask(dec.num_blocks, 8, prompt.device), torch.arange(len(dec.x))[None]
+    noise = gumbel_noise(key, list(range(len(dec.x))), VOCAB) if key else None
+    want_p, want_keyed, n_edits = {}, {}, 0
+    while not dec.done:
+        start, end = dec.start, dec.end
+        before = dec.x[start:end].clone()
+        with torch.no_grad():
+            logits = tiny_model(dec.x[None, :end], attn[:, :, :end, :end], pos[:, :end])[0, start:end]
+        dec.step(logits)
+        scaled = logits.index_fill(-1, torch.tensor([MASK_ID]), -torch.inf) / (temperature or 1.0)
+        probs = torch.softmax(scaled, dim=-1)
+        active = before == MASK_ID
+        fallback = bool(active.any()) and not bool((probs.max(-1).values[active] > settings.get("threshold", 0.7)).any())
+        for i in (dec.x[start:end] != before).nonzero()[:, 0].tolist():
+            a, tok = start + i, int(dec.x[start + i])
+            want_p[a] = float(probs[i, tok])
+            committed = bool(active[i])
+            n_edits += not committed
+            want_keyed[a] = key is not None and (scope == "all" or (committed and (scope == "commit" or fallback)))
+            if want_keyed[a]:
+                assert int((scaled[i] + noise[a - prompt.shape[1]]).argmax()) == tok
+    gen = dec.result()
+    n = prompt.shape[1]
+    assert len(gen.token_probs) == len(gen.token_keyed) == len(gen.tokens) > 0
+    assert gen.token_probs == pytest.approx([want_p[n + j] for j in range(len(gen.tokens))], rel=1e-6)
+    assert gen.token_keyed == [want_keyed[n + j] for j in range(len(gen.tokens))]
+    assert any(gen.token_keyed) == (key is not None)
+    if settings.get("editing_threshold") == 0.0:
+        assert n_edits > 0  # the edit path was exercised
+
+
+def test_self_correct_finds_nothing_to_fix_in_a_decoded_answer(tiny_model, prompt):
+    """A block ends when an editing pass changes nothing, and with block-causal attention later blocks never
+    change what that pass read. So the editor run again over the decoder's final state edits nothing and reads
+    each answer block once."""
+    dec = Decoder(prompt, mask_id=MASK_ID, eos_id=EOS_ID, gen_length=48, block_length=16, editing_threshold=0.5)
+    attn = block_attention_mask(dec.num_blocks, 16, prompt.device)
+    position_ids = torch.arange(len(dec.x))[None]
+    with torch.no_grad():
+        while not dec.done:
+            end = dec.end
+            dec.step(tiny_model(dec.x[None, :end], attn[:, :, :end, :end], position_ids[:, :end])[0, dec.start : end])
+    gen, x = dec.result(), dec.x[: dec.end]
+    assert gen.visible_edits
+    n_prompt, n = prompt.shape[1], len(gen.tokens)
+    edited, edits, passes, _ = self_correct(tiny_model.rows, x, n_prompt, n, mask_id=MASK_ID, eos_id=EOS_ID,
+                                            block_length=16)
+    assert edits == 0 and torch.equal(edited, x)
+    assert passes == -(-(n_prompt + n) // 16) - n_prompt // 16
+
+
+def test_self_correct_rewrites_only_confident_answer_tokens(tiny_model):
+    """One token holds almost all the mass at each answer position, except at positions 3, 7, ... (uniform, far
+    below the threshold), and at position 10 that token is EOS. Block by block, each pass reading blocks 0..b,
+    the editor rewrites the confident positions and then makes a pass that changes nothing; the uniform ones
+    stay, the EOS proposal is counted but not written, and the prompt and the EOS after the answer stay."""
+    n_prompt, block, n = 10, 8, 20
+    target = 20 + torch.arange(n) % 5
+    target[10] = EOS_ID
+    vocab = torch.arange(VOCAB)
+    calls = []
+
+    def rows_fn(seq, attn, pos, rows):
+        calls.append((seq.shape[1], attn.shape[-1], rows[0].tolist()))
+        i = rows - n_prompt
+        logits = torch.where(vocab == target[i][..., None], 40.0, tiny_model.rows(seq, attn, pos, rows))
+        return logits.masked_fill((i % 4 == 3)[..., None], 0.0)
+
+    x = torch.full((32,), EOS_ID)
+    x[:n_prompt] = torch.arange(1, n_prompt + 1)
+    x[n_prompt : n_prompt + n] = 30 + torch.arange(n) % 7
+    settings = dict(mask_id=MASK_ID, eos_id=EOS_ID, block_length=block)
+    edited, edits, passes, eos = self_correct(rows_fn, x, n_prompt, n, **settings)
+    i = torch.arange(n)
+    sure = (i % 4 != 3) & (i != 10)
+    answer, before = edited[n_prompt : n_prompt + n], x[n_prompt : n_prompt + n]
+    assert torch.equal(answer[sure], target[sure]) and torch.equal(answer[~sure], before[~sure])
+    assert torch.equal(edited[:n_prompt], x[:n_prompt]) and torch.equal(edited[n_prompt + n :], x[n_prompt + n :])
+    assert (edits, passes, eos) == (int(sure.sum()), 6, 1)
+    assert calls == [(16, 16, list(range(10, 16)))] * 2 + [(24, 24, list(range(16, 24)))] * 2 + [
+        (32, 32, list(range(24, 30)))] * 2
+    assert torch.equal(self_correct(rows_fn, x, n_prompt, n, **settings, max_post_steps=1)[0], edited)
+    untouched = self_correct(rows_fn, x, n_prompt, n, **settings, editing_threshold=1.0)
+    assert torch.equal(untouched[0], x) and untouched[1:] == (0, 3, 0)
+    with pytest.raises(ValueError):
+        self_correct(rows_fn, x[:30], n_prompt, n, **settings)

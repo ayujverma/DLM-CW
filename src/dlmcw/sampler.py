@@ -36,6 +36,8 @@ every committed token, as in the published setting.
 Batching (`generate_batch`) runs many sequences through one forward pass per step. Each sequence keeps
 its own state and makes the same decisions as `generate` would on the same logits; only the forward pass
 is shared, so results can differ from `generate` by floating-point rounding in the model, not by logic.
+`self_correct` runs the editor alone over a finished answer, as decoding does on each block once its masks
+are gone (to see what self-correction does to an answer watermarked after decoding).
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -78,6 +80,11 @@ class Generation:
     hit_eos: bool
     n_forward: int
     edits: list[Edit] = field(default_factory=list)  # every edit, including ones later cut off by EOS
+    # Per token, from its last write (commit or edit): its probability in the distribution that decision was
+    # made on (tempered if T > 0; see watermark_scope), and whether the keyed Gumbel proposal made it, in which
+    # case the token is argmax(log p + G) at its position (what an oracle detector would know).
+    token_probs: list[float] = field(default_factory=list)
+    token_keyed: list[bool] = field(default_factory=list)
 
     @property
     def visible_edits(self) -> list[Edit]:
@@ -184,6 +191,8 @@ class Decoder:
         self.x = torch.full((self.num_blocks * block_length,), mask_id, dtype=torch.long, device=device)
         self.x[:n_prompt] = prompt_ids[0]
         self.edits: list[Edit] = []
+        self.written_prob = torch.full((len(self.x),), math.nan, device=device)  # see Generation.token_probs
+        self.written_keyed = torch.zeros(len(self.x), dtype=torch.bool, device=device)
         self.n_forward = 0
         self.done = False
         self._start_block(n_prompt // block_length)
@@ -192,7 +201,8 @@ class Decoder:
     def _start_block(self, b: int) -> None:
         self.b = b
         self.start, self.end = b * self.block_length, (b + 1) * self.block_length
-        self.block = self.x[self.start : self.end]  # view: writes go into x
+        self.block = self.x[self.start : self.end]  # views: writes go into x and the written_* records
+        self.block_prob, self.block_keyed = self.written_prob[self.start : self.end], self.written_keyed[self.start : self.end]
         self.in_prompt = torch.arange(self.start, self.end, device=self.device) < self.n_prompt
         self.gen_pos = [max(i - self.n_prompt, 0) for i in range(self.start, self.end)]  # prompt slots are never written
         self.noise = self.green = None
@@ -246,6 +256,7 @@ class Decoder:
             probs = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
             prob, write = probs.max(dim=-1)
         commit = torch.zeros_like(active)
+        keyed = self.key is not None and self.watermark_scope in ("all", "commit")  # commits decided by the key
         if active.any():
             confident = active & (prob > self.threshold)
             if confident.any():
@@ -253,6 +264,7 @@ class Decoder:
             else:  # topk, not argmax, to break ties the way the reference does
                 commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
                 write = torch.where(commit, tok, write)
+                keyed = self.key is not None
 
         edit = torch.zeros_like(active)
         if self.editing_threshold is not None:
@@ -271,7 +283,11 @@ class Decoder:
                     self.edits.append(Edit(start + i - self.n_prompt, int(old[j]), int(edit_write[i]), self.n_forward,
                                            old_p[j], float(edit_prob[i]), ent[j], not bool(active.any())))
             block[edit] = edit_write[edit]
+            self.block_prob[edit] = edit_probs[edit].gather(-1, edit_write[edit][:, None])[:, 0].float()
+            self.block_keyed[edit] = self.key is not None and self.watermark_scope == "all"
         block[commit] = write[commit]
+        self.block_prob[commit] = probs[commit].gather(-1, write[commit][:, None])[:, 0].float()
+        self.block_keyed[commit] = keyed
 
         if (not active.any() and not edit.any()) or (
             self.editing_threshold is None and not (block == mask_id).any()  # the reference runs one more no-op pass
@@ -283,7 +299,9 @@ class Decoder:
         out = self.x[self.n_prompt : self.n_prompt + self.gen_length].tolist()
         hit_eos = self.eos_id in out
         tokens = out[: out.index(self.eos_id)] if hit_eos else out
-        return Generation(tokens=tokens, hit_eos=hit_eos, n_forward=self.n_forward, edits=self.edits)
+        answer = slice(self.n_prompt, self.n_prompt + len(tokens))
+        return Generation(tokens=tokens, hit_eos=hit_eos, n_forward=self.n_forward, edits=self.edits,
+                          token_probs=self.written_prob[answer].tolist(), token_keyed=self.written_keyed[answer].tolist())
 
 
 @torch.no_grad()
@@ -358,3 +376,50 @@ def generate_batch(
             else:
                 still.append((i, d))
         active = still
+
+
+@torch.no_grad()
+def self_correct(
+    model: BatchModelFn,
+    x: torch.Tensor,
+    n_prompt: int,
+    n_tokens: int,
+    *,
+    mask_id: int,
+    eos_id: int,
+    block_length: int = 32,
+    editing_threshold: float = 0.5,
+    max_post_steps: int = 16,
+) -> tuple[torch.Tensor, int, int, int]:
+    """`Decoder`'s editor run over a finished answer: positions n_prompt .. n_prompt + n_tokens - 1 of `x`, which
+    holds whole blocks. As decoding does once a block has no masks left, block by block each pass reads blocks
+    0..b and overwrites every answer position of block b whose top token (mask token excluded) differs and has
+    probability above `editing_threshold`, until a pass edits nothing or `max_post_steps` passes have run. The
+    proposals are the model's own, so the editor cannot see a watermark, as with scope "commit". Unlike decoding
+    it never writes EOS and leaves the positions after the answer alone, so the answer keeps its length.
+    Returns (edited copy of x, tokens overwritten, forward passes, answer positions where the editor's proposal
+    was EOS and was skipped)."""
+    end_answer = n_prompt + n_tokens
+    if len(x) % block_length or not 0 <= n_prompt < end_answer <= len(x):
+        raise ValueError(f"bad layout: length {len(x)}, block {block_length}, prompt {n_prompt}, answer {n_tokens}")
+    x = x.clone()
+    attn = block_attention_mask(len(x) // block_length, block_length, x.device)
+    position_ids = torch.arange(len(x), device=x.device)[None]
+    mask = torch.tensor([mask_id], device=x.device)
+    wants_eos = torch.zeros(len(x), dtype=torch.bool, device=x.device)
+    edits = passes = 0
+    for b in range(n_prompt // block_length, -(-end_answer // block_length)):
+        end = (b + 1) * block_length
+        rows = torch.arange(max(b * block_length, n_prompt), min(end, end_answer), device=x.device)
+        for _ in range(max_post_steps):
+            logits = model(x[None, :end], attn[:, :, :end, :end], position_ids[:, :end], rows[None])[0]
+            passes += 1
+            prob, tok = torch.softmax(logits.index_fill(-1, mask, -torch.inf), dim=-1).max(dim=-1)
+            confident = prob > editing_threshold
+            wants_eos[rows[confident & (tok == eos_id)]] = True
+            edit = confident & (tok != x[rows]) & (tok != eos_id)
+            if not edit.any():
+                break
+            x[rows[edit]] = tok[edit]
+            edits += int(edit.sum())
+    return x, edits, passes, int(wants_eos.sum())

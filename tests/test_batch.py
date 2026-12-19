@@ -42,7 +42,9 @@ def same(a, b):
     def close(x, y):
         return all(math.isclose(getattr(x, f), getattr(y, f), rel_tol=1e-5, abs_tol=1e-5) for f in FLOATS)
 
-    return decisions(a) == decisions(b) and all(close(x, y) for x, y in zip(a.edits, b.edits))
+    return (decisions(a) == decisions(b) and all(close(x, y) for x, y in zip(a.edits, b.edits))
+            and a.token_keyed == b.token_keyed
+            and all(math.isclose(x, y, rel_tol=1e-5, abs_tol=1e-5) for x, y in zip(a.token_probs, b.token_probs)))
 
 
 FLOATS = ("old_probability", "new_probability", "entropy")

@@ -8,7 +8,8 @@ fix wrong answers, and whether they erase a keyed watermark when they do. Model:
 - `dlmcw.sampler`: LLaDA 2.1's block refinement loop (same as the model's own `generate`, batch size 1), with
   editing switchable via `editing_threshold=None`, every edit logged, and proposals drawn greedily or by
   keyed Gumbel-max. `generate_batch` runs many answers through each forward pass, each making the same
-  decisions it would alone (`scripts/evaluate.py --batch-size`).
+  decisions it would alone (`scripts/evaluate.py --batch-size`). `self_correct` runs the editor alone over a
+  finished answer, block by block, as decoding does once a block has no masks left.
 - `dlmcw.watermark`: the keyed Gumbel-max PRF, HMAC-SHA256(key, position), and its detector. The score
   sum of -log(1-u) is Gamma(n, 1) without the watermark. `calibrate_threshold` sets an empirical 1% FPR
   threshold from unwatermarked texts.
@@ -28,7 +29,19 @@ fix wrong answers, and whether they erase a keyed watermark when they do. Model:
   the answer against the canonical solution on every test input in a separate, time-limited process.
 - `dlmcw.waterbench`: WaterBench's open-ended prompts (the detection set of Gloaguen et al.).
 - `scripts/evaluate.py --task {gsm8k,humaneval,mbpp,waterbench}`: one JSON line per (problem, condition), resumable;
-  `--summarize` prints accuracy, edits, repeats and detection rates per condition.
+  `--summarize` prints accuracy, edits, repeats and detection rates per condition. Each row keeps every token's
+  probability when it was last written and whether the key chose it (`token_probs`, `token_keyed`).
+- `dlmcw.capacity`, `scripts/capacity_audit.py`: predicted detection of a keyed fixed-point watermark from
+  forward passes over native answers (the watermark-design doc's go/no-go test).
+- `dlmcw.fixed_point`: the masked-set watermark (mask every second answer position, fill it once from the
+  model with keyed Gumbel noise; the detector masks the same positions and replays it) and the iterative fixed
+  point, with the final-context match detector. The masked set can seed its noise from each masked position's
+  two neighbours instead of its position, so a detector needs only the key and the answer.
+  `scripts/fixed_point_probe.py` watermarks native answers, grades them and detects them. With `--repair` it
+  then lets LLaDA's own editor correct every watermarked answer and grades and detects it again.
+- `dlmcw.detectors`, `scripts/stage_a.py`: Stage A, four detectors on the same Gumbel answers (plain,
+  entropy-weighted, final-context match, and an oracle that knows the generation-time probabilities), each
+  with an exact per-text null.
 
 ## Local setup (Mac or Linux)
 
@@ -56,6 +69,9 @@ sbatch scripts/tacc/env_check.slurm
 sbatch scripts/tacc/smoke.slurm         # 5-question smoke test + float32 mask check (80 GB GPUs only)
 sbatch scripts/tacc/eval.slurm                 # unwatermarked GSM8K baseline, editing on and off
 TASK=humaneval sbatch scripts/tacc/eval.slurm  # same on HumanEval+ (TASK=mbpp for MBPP+)
+TASK=humaneval sbatch scripts/tacc/study.slurm # self-correction comparison, Stage A, masked set and fixed point
+TASK=humaneval STUDY=$WORK/dlmcw/results/study/humaneval/<job id> sbatch scripts/tacc/repair.slurm
+                                               # that study's answers: watermark, self-correct, grade, detect
 ```
 
 GPU jobs run one independent process per GPU (`start_worker` / `wait_workers` in `scripts/tacc/tacc_env.sh`).
