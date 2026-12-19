@@ -73,12 +73,24 @@ def score_many(texts: list[list[int]], key: bytes, vocab_size: int) -> list[Dete
         if n == 0:
             out.append(Detection(0, 0.0, 1.0))
             continue
-        p = torch.special.gammaincc(
-            torch.tensor(float(n), dtype=torch.float64, device="cpu"),
-            torch.tensor(s, dtype=torch.float64, device="cpu"),
-        )
-        out.append(Detection(n, s, float(p)))
+        out.append(Detection(n, s, gamma_p_value(n, s)))
     return out
+
+
+def gamma_p_value(n: int, s: float) -> float:
+    """P(Gamma(n, 1) >= s): the p-value of a sum of n scores."""
+    return float(torch.special.gammaincc(torch.tensor(float(n), dtype=torch.float64), torch.tensor(s, dtype=torch.float64)))
+
+
+def scores_and_noise(tokens: list[int], key: bytes, vocab_size: int) -> tuple[list[float], torch.Tensor]:
+    """From one pass over the key's uniforms at generated positions 0 .. len(tokens) - 1: each token's score
+    -log(1 - u_j(tokens[j])) (Exp(1) for a text that does not depend on the key), and `gumbel_noise` there."""
+    scores, noise = [], []
+    for j, t in enumerate(tokens):
+        u = position_uniforms(key, j, vocab_size)
+        scores.append(-math.log1p(-u[t].item()))
+        noise.append(-torch.log(-torch.log(u)))
+    return scores, torch.stack(noise).float() if noise else torch.zeros((0, vocab_size))
 
 
 def score_tokens(tokens: list[int], key: bytes, vocab_size: int) -> Detection:

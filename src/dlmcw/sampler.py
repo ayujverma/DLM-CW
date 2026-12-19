@@ -78,6 +78,11 @@ class Generation:
     hit_eos: bool
     n_forward: int
     edits: list[Edit] = field(default_factory=list)  # every edit, including ones later cut off by EOS
+    # Per token, from its last write (commit or edit): its probability in the distribution that decision was
+    # made on (tempered if T > 0; see watermark_scope), and whether the keyed Gumbel proposal made it, in which
+    # case the token is argmax(log p + G) at its position (what an oracle detector would know).
+    token_probs: list[float] = field(default_factory=list)
+    token_keyed: list[bool] = field(default_factory=list)
 
     @property
     def visible_edits(self) -> list[Edit]:
@@ -184,6 +189,8 @@ class Decoder:
         self.x = torch.full((self.num_blocks * block_length,), mask_id, dtype=torch.long, device=device)
         self.x[:n_prompt] = prompt_ids[0]
         self.edits: list[Edit] = []
+        self.written_prob = torch.full((len(self.x),), math.nan, device=device)  # see Generation.token_probs
+        self.written_keyed = torch.zeros(len(self.x), dtype=torch.bool, device=device)
         self.n_forward = 0
         self.done = False
         self._start_block(n_prompt // block_length)
@@ -192,7 +199,8 @@ class Decoder:
     def _start_block(self, b: int) -> None:
         self.b = b
         self.start, self.end = b * self.block_length, (b + 1) * self.block_length
-        self.block = self.x[self.start : self.end]  # view: writes go into x
+        self.block = self.x[self.start : self.end]  # views: writes go into x and the written_* records
+        self.block_prob, self.block_keyed = self.written_prob[self.start : self.end], self.written_keyed[self.start : self.end]
         self.in_prompt = torch.arange(self.start, self.end, device=self.device) < self.n_prompt
         self.gen_pos = [max(i - self.n_prompt, 0) for i in range(self.start, self.end)]  # prompt slots are never written
         self.noise = self.green = None
@@ -246,6 +254,7 @@ class Decoder:
             probs = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
             prob, write = probs.max(dim=-1)
         commit = torch.zeros_like(active)
+        keyed = self.key is not None and self.watermark_scope in ("all", "commit")  # commits decided by the key
         if active.any():
             confident = active & (prob > self.threshold)
             if confident.any():
@@ -253,6 +262,7 @@ class Decoder:
             else:  # topk, not argmax, to break ties the way the reference does
                 commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
                 write = torch.where(commit, tok, write)
+                keyed = self.key is not None
 
         edit = torch.zeros_like(active)
         if self.editing_threshold is not None:
@@ -271,7 +281,11 @@ class Decoder:
                     self.edits.append(Edit(start + i - self.n_prompt, int(old[j]), int(edit_write[i]), self.n_forward,
                                            old_p[j], float(edit_prob[i]), ent[j], not bool(active.any())))
             block[edit] = edit_write[edit]
+            self.block_prob[edit] = edit_probs[edit].gather(-1, edit_write[edit][:, None])[:, 0].float()
+            self.block_keyed[edit] = self.key is not None and self.watermark_scope == "all"
         block[commit] = write[commit]
+        self.block_prob[commit] = probs[commit].gather(-1, write[commit][:, None])[:, 0].float()
+        self.block_keyed[commit] = keyed
 
         if (not active.any() and not edit.any()) or (
             self.editing_threshold is None and not (block == mask_id).any()  # the reference runs one more no-op pass
@@ -283,7 +297,9 @@ class Decoder:
         out = self.x[self.n_prompt : self.n_prompt + self.gen_length].tolist()
         hit_eos = self.eos_id in out
         tokens = out[: out.index(self.eos_id)] if hit_eos else out
-        return Generation(tokens=tokens, hit_eos=hit_eos, n_forward=self.n_forward, edits=self.edits)
+        answer = slice(self.n_prompt, self.n_prompt + len(tokens))
+        return Generation(tokens=tokens, hit_eos=hit_eos, n_forward=self.n_forward, edits=self.edits,
+                          token_probs=self.written_prob[answer].tolist(), token_keyed=self.written_keyed[answer].tolist())
 
 
 @torch.no_grad()

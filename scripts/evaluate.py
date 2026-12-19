@@ -146,6 +146,8 @@ def run(args: argparse.Namespace) -> None:
             "seconds": round(seconds, 3),
             "batch_size": args.batch_size,
             "tokens": gen.tokens,
+            "token_probs": [float(f"{q:.7g}") for q in gen.token_probs],  # see dlmcw.sampler.Generation
+            "token_keyed": [int(k) for k in gen.token_keyed],
             "text": text,
         }
 
