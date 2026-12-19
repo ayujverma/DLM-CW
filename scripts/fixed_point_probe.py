@@ -259,11 +259,11 @@ def summarize_repair(recs: list[dict], rng: np.random.Generator) -> None:
     print("Self-correction after the watermark: pass@1 of the native answers, of the native answers after LLaDA's\n"
           "editor (the control), and of every watermarked answer (one per key) before and after the editor; tokens\n"
           "that differ from the native answer; the editor's edits per answer; answers where it proposed EOS, which\n"
-          "is not written.\n")
+          "is not written. \"Fixed\": of the answers the watermark broke, the share that pass after editing.\n")
     print("| pass | tau | answers | native pass@1 | native, edited | watermarked | watermarked, edited | "
-          "right to wrong: watermarked / edited | changed tokens: watermarked / edited | "
+          "right to wrong: watermarked / edited | fixed | changed tokens: watermarked / edited | "
           "edits: native / watermarked | EOS skipped | converged |")
-    print("| --- | ---: |" + " ---: |" * 10)
+    print("| --- | ---: |" + " ---: |" * 11)
     table = []
     for pass_, tau in REPAIR_SETTINGS:
         rs = [r for r in recs if (r["pass"], r["tau"]) == (pass_, tau)]
@@ -272,26 +272,29 @@ def summarize_repair(recs: list[dict], rng: np.random.Generator) -> None:
         pairs = [(r["native_correct"], m) for r in rs for m in r["marked"]]
         ms = [m for _, m in pairs]
         es = [m["repaired"] for m in ms]
-        quality = "- | - | - | - | -"
+        quality = "- | - | - | - | - | -"
         if graded:
+            broken = [m["repaired"]["correct"] for c, m in pairs if c and not m["correct"]]
             quality = " | ".join([pct(mean(r["native_correct"] for r in rs)),
                                   pct(mean(r["native_repaired"]["correct"] for r in rs)),
                                   pct(mean(m["correct"] for m in ms)), pct(mean(e["correct"] for e in es)),
                                   f"{pct(mean(c and not m['correct'] for c, m in pairs))} / "
-                                  f"{pct(mean(c and not m['repaired']['correct'] for c, m in pairs))}"])
+                                  f"{pct(mean(c and not m['repaired']['correct'] for c, m in pairs))}",
+                                  f"{pct(mean(broken))} of {len(broken)}" if broken else "-"])
         print(f"| {pass_} | {tau} | {len(rs)} | {quality} | "
               f"{mean(m['changed'] for m in ms):.2f} / {mean(e['changed'] for e in es):.2f} | "
               f"{mean(r['native_repaired']['edits'] for r in rs):.2f} / {mean(e['edits'] for e in es):.2f} | "
               f"{pct(mean(e['eos_skipped'] > 0 for e in es))} | {pct(mean(m['converged'] for m in ms))} |")
         table.append((pass_, tau, rs, ms, es))
     print("\nDetection before and after the editor: TPR at 1% / 5% FPR per answer, exact null (the native answers\n"
-          "under random keys); matches after editing over matches before; pooled answers as in the probe summary.\n")
-    print("| pass | tau | TPR@1: watermarked / edited | TPR@5, edited | matches after / before | "
+          "under random keys); the median evidence per answer (bits: sum of log2 1/q~ over the matched marks);\n"
+          "pooled answers as in the probe summary.\n")
+    print("| pass | tau | TPR@1: watermarked / edited | TPR@5, edited | median bits: watermarked / edited | "
           "pooled 3 / 5 / 8, edited: TPR@1 | null FPR@1 / @5 | correct and detected@1: watermarked / edited |")
     print("| --- | ---: |" + " ---: |" * 6)
     for pass_, tau, rs, ms, es in table:
         p, pe = np.array([m["p"] for m in ms]), np.array([e["p"] for e in es])
-        kept = sum(e["matched"] for e in es) / max(1, sum(m["matched"] for m in ms))
+        bits = f"{statistics.median(m['bits'] for m in ms):.2f} / {statistics.median(e['bits'] for e in es):.2f}"
         pooled = pooled_tpr([{"marked": [m["repaired"] for m in r["marked"]]} for r in rs], pass_ == "masked-context", rng)
         null = np.array([q for r in rs for q in r["null_p"]])
         joint = "-"
@@ -299,7 +302,7 @@ def summarize_repair(recs: list[dict], rng: np.random.Generator) -> None:
             joint = (f"{pct(mean(bool(m['correct']) and m['p'] <= 0.01 for m in ms))} / "
                      f"{pct(mean(bool(e['correct']) and e['p'] <= 0.01 for e in es))}")
         print(f"| {pass_} | {tau} | {pct(np.mean(p <= 0.01))} / {pct(np.mean(pe <= 0.01))} | {pct(np.mean(pe <= 0.05))} | "
-              f"{pct(kept)} | {' / '.join(pooled)} | {pct(np.mean(null <= 0.01))} / {pct(np.mean(null <= 0.05))} | {joint} |")
+              f"{bits} | {' / '.join(pooled)} | {pct(np.mean(null <= 0.01))} / {pct(np.mean(null <= 0.05))} | {joint} |")
 
 
 def main() -> None:
