@@ -1,12 +1,12 @@
 """Is batched generation the same computation as one answer at a time, up to bf16 rounding? And how fast?
 
-1. Logits: the first block of one GSM8K prompt, computed alone, alone again, in a batch of identical
+1. Logits: the first block of one HumanEval+ prompt, computed alone, alone again, in a batch of identical
    copies, and right-padded in a batch with longer prompts. Each is compared with "alone" and with the
    bf16 noise floor (the same block computed with a later block present: a shape change only, see
    scripts/smoke.py). Differences at the floor's size mean the batch changes only rounding; much larger
    ones mean a bug.
-2. Speed: greedy answers (editing on) to --n questions, one at a time on the original path and with
-   `generate_many` at each --batch-sizes: wall time, peak GPU memory, accuracy, and how many answers are
+2. Speed: greedy answers (editing on) to --n HumanEval+ problems, one at a time on the original path and with
+   `generate_many` at each --batch-sizes: wall time, peak GPU memory, pass rate (base and plus tests), and how many answers are
    token-identical to the original path. In bf16 a rounding difference can tip a near-tie, after which an
    answer drifts, so identical counts can be low while accuracy matches.
 
@@ -23,7 +23,7 @@ from pathlib import Path
 import torch
 from smoke import block_causal_check, sync
 
-from dlmcw.gsm8k import PROMPT_SUFFIX, is_correct, load_test
+from dlmcw import code
 from dlmcw.llada import MODEL_ID, QUALITY, LLaDA21
 from dlmcw.sampler import Decoder, generate_batch
 
@@ -56,16 +56,16 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", default=MODEL_ID)
     ap.add_argument("--device", default="auto")
-    ap.add_argument("--gsm8k", default="data/gsm8k_test.jsonl")
+    ap.add_argument("--humaneval", default="data/HumanEvalPlus.jsonl.gz")
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--batch-sizes", default="1,4,8,16")
-    ap.add_argument("--gen-length", type=int, default=512)
+    ap.add_argument("--gen-length", type=int, default=1024)
     ap.add_argument("--out", default="runs/batch_check.json")
     args = ap.parse_args()
 
     llada = LLaDA21(args.model_dir, device=args.device)
-    rows = load_test(args.gsm8k)[: args.n]
-    questions = [r["question"] + PROMPT_SUFFIX for r in rows]
+    tasks = code.load_tasks("humaneval", args.humaneval)[: args.n]
+    questions = [t["prompt"] for t in tasks]
     prompts = [llada.encode_chat(q) for q in questions]
 
     # 1. logits
@@ -97,7 +97,7 @@ def main() -> None:
         sync(llada.device)
         seconds = time.time() - t
         peak = torch.cuda.max_memory_allocated() / 1e9 if llada.device.type == "cuda" else float("nan")
-        correct = sum(is_correct(llada.decode(g.tokens), r["answer"]) for g, r in zip(gens, rows))
+        correct = sum(code.grade(llada.decode(g.tokens), t)[1] for g, t in zip(gens, tasks))  # plus tests
         print(f"{name}: {seconds:.0f}s, {seconds / len(questions):.1f} s/answer, peak {peak:.1f} GB, "
               f"{correct}/{len(questions)} correct", flush=True)
         return {"name": name, "batch_size": batch_size, "seconds": seconds, "peak_gb": peak, "correct": correct,
