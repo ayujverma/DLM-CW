@@ -12,8 +12,9 @@ Conditions (each with editing off and on; "on" is the model card's quality mode)
   wm_off / wm_on          T=1, keyed Gumbel noise with the detection key
   kgw_off / kgw_on        greedy with the green-list (KGW) watermark of the detection key (--kgw-scheme)
   kgwctrl_off / kgwctrl_on  the same with the control key
-Watermarked conditions use --scope: "fallback" (the watermark only picks fallback tokens) or "all" (every
-decision sees it, as in the published methods); see dlmcw.sampler. --threshold 1.0 commits one token per step.
+Watermarked conditions use --scope: "fallback" (the watermark only picks fallback tokens), "all" (every
+decision sees it, as in the published methods) or "commit" (commits see it, the self-correcting editor
+doesn't); see dlmcw.sampler. --threshold 1.0 commits one token per step.
   clean_on_hfmask  as clean_on, but with the 0/1 mask the model's own generate passes (earlier blocks
                    can see the current one); for comparison with numbers produced by that generate
 
@@ -213,7 +214,7 @@ def main() -> None:
     ap.add_argument("--kgw-gamma", type=float, default=0.25, help="green fraction of the vocabulary")
     ap.add_argument("--kgw-scheme", choices=["position", "prev"], default="position",
                     help="green list keyed on the position, or on the previous token (Gloaguen et al.)")
-    ap.add_argument("--scope", choices=["fallback", "all"], default="fallback",
+    ap.add_argument("--scope", choices=["fallback", "all", "commit"], default="fallback",
                     help="which decoding decisions the watermark affects (dlmcw.sampler)")
     ap.add_argument("--threshold", type=float, help="commit threshold (default: the model card's 0.7)")
     ap.add_argument("--seed", type=int, default=0)

@@ -18,6 +18,8 @@ SETTINGS = [
     dict(temperature=1.0, seed=7),
     dict(kgw_key=b"wm", kgw_scheme="prev", watermark_scope="all"),
     dict(kgw_key=b"wm", kgw_scheme="position", kgw_delta=4.0),
+    dict(temperature=1.0, key=b"wm", watermark_scope="commit"),
+    dict(kgw_key=b"wm", kgw_scheme="prev", watermark_scope="commit", editing_threshold=0.0, max_post_steps=3),
 ]
 PROMPT_LENGTHS = [3, 10, 15, 16, 21]  # inside, at and across block boundaries (block_length 8)
 

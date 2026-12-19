@@ -27,8 +27,12 @@ used for detection is the control. `watermark_scope` says which decisions see th
     the token of a fallback commit (one slot, no position clears `threshold`). The editor is the model's
     own. For Gumbel that token is an exact sample, since no earlier decision used its noise. This
     mirrors native sampling, which with thresholds of 0.5 or more is random only in fallback commits.
-With `threshold=1.0` every commit is a fallback commit, one token per step, so both scopes watermark
-every token, as in the published setting.
+  * "commit": every commit is decided on the watermarked proposal, as in "all", but the editor decides
+    on the model's own distribution and so cannot see the watermark. Editing off, it equals "all". It
+    separates what a self-correcting editor does to a watermark it doesn't know about from what a
+    watermark-aware editor ("all") does.
+With `threshold=1.0` every commit is a fallback commit, one token per step, so every scope watermarks
+every committed token, as in the published setting.
 Batching (`generate_batch`) runs many sequences through one forward pass per step. Each sequence keeps
 its own state and makes the same decisions as `generate` would on the same logits; only the forward pass
 is shared, so results can differ from `generate` by floating-point rounding in the model, not by logic.
@@ -162,7 +166,7 @@ class Decoder:
             raise ValueError("temperature > 0 needs exactly one of key (keyed Gumbel) or seed (multinomial)")
         if kgw_key is not None and (temperature != 0 or not math.isfinite(kgw_delta) or not 0 < kgw_gamma < 1):
             raise ValueError("kgw_key needs greedy decoding, a finite kgw_delta and 0 < kgw_gamma < 1")
-        if kgw_scheme not in ("position", "prev") or watermark_scope not in ("all", "fallback"):
+        if kgw_scheme not in ("position", "prev") or watermark_scope not in ("all", "fallback", "commit"):
             raise ValueError(f"unknown kgw_scheme {kgw_scheme!r} or watermark_scope {watermark_scope!r}")
         self.mask_id, self.eos_id = mask_id, eos_id
         self.gen_length, self.block_length = gen_length, block_length
@@ -233,8 +237,11 @@ class Decoder:
                 bias = self.kgw_delta * self.green
             tok, tok_prob, tok_probs = propose(logits + bias.to(logits.dtype), temperature, None, self.rng)
 
-        if not self.watermarked or self.watermark_scope == "all":  # decide by the proposal itself
+        own = None  # the model's own distribution, where a decision must not see the watermark
+        if not self.watermarked or self.watermark_scope in ("all", "commit"):  # decide by the proposal itself
             write, prob, probs = tok, tok_prob, tok_probs
+            if self.watermarked and self.watermark_scope == "commit":
+                own = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
         else:  # greedy decisions on the model's own distribution; the watermark only picks fallback tokens
             probs = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
             prob, write = probs.max(dim=-1)
@@ -249,18 +256,22 @@ class Decoder:
 
         edit = torch.zeros_like(active)
         if self.editing_threshold is not None:
-            edit = ~active & ~self.in_prompt & (prob > self.editing_threshold) & (write != block)
+            if own is None:
+                edit_write, edit_prob, edit_probs = write, prob, probs
+            else:  # scope "commit": the editor is the model's own
+                edit_probs = own
+                edit_prob, edit_write = own.max(dim=-1)
+            edit = ~active & ~self.in_prompt & (edit_prob > self.editing_threshold) & (edit_write != block)
             rows = edit.nonzero()[:, 0]
             if len(rows):
                 old = block[rows]
-                old_p = probs[rows, old].float().tolist()
+                old_p = edit_probs[rows, old].float().tolist()
                 ent = _entropy(logits[rows], temperature).tolist()
                 for j, i in enumerate(rows.tolist()):
-                    self.edits.append(Edit(start + i - self.n_prompt, int(old[j]), int(write[i]), self.n_forward,
-                                           old_p[j], float(prob[i]), ent[j], not bool(active.any())))
-
-        change = commit | edit
-        block[change] = write[change]
+                    self.edits.append(Edit(start + i - self.n_prompt, int(old[j]), int(edit_write[i]), self.n_forward,
+                                           old_p[j], float(edit_prob[i]), ent[j], not bool(active.any())))
+            block[edit] = edit_write[edit]
+        block[commit] = write[commit]
 
         if (not active.any() and not edit.any()) or (
             self.editing_threshold is None and not (block == mask_id).any()  # the reference runs one more no-op pass
@@ -282,7 +293,7 @@ def generate(model: ModelFn, prompt_ids: torch.Tensor, **settings) -> Generation
     `editing_threshold=None` turns editing off. temperature 0 is greedy; temperature > 0 needs exactly one of
     `key` (keyed Gumbel noise, fixed per position) or `seed` (fresh multinomial noise every step). `kgw_key`
     (greedy only) adds a green-list bias, scheme "position" or "prev" (`dlmcw.kgw`). `watermark_scope` is
-    "all" or "fallback" (module docstring).
+    "all", "fallback" or "commit" (module docstring).
     """
     dec = Decoder(prompt_ids, **settings)
     device = prompt_ids.device

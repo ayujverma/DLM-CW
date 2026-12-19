@@ -16,8 +16,10 @@ fix wrong answers, and whether they erase a keyed watermark when they do. Model:
   previous token in expectation over the context (`kgw_scheme="prev"`), with binomial detectors.
 - Watermark scope (`watermark_scope`): `"all"` applies the watermark to every decoding decision, as the
   published diffusion-LM watermarks do; `"fallback"` keeps every decision greedy and only watermarks the
-  tokens LLaDA commits when no position is confident. `threshold=1.0` decodes one token per step, the
-  setting those papers used. See the `dlmcw.sampler` docstring for why both exist.
+  tokens LLaDA commits when no position is confident; `"commit"` watermarks commits as `"all"` does but
+  leaves the editor (self-correction) on the model's own distribution, blind to the watermark.
+  `threshold=1.0` decodes one token per step, the setting those papers used. See the `dlmcw.sampler`
+  docstring for why each exists.
 - `dlmcw.llada`: loads LLaDA2.1-mini on cuda, mps or cpu with a real block-causal mask (the model's own
   `generate` passes a 0/1 mask that attention adds rather than applies; `hf_mask=True` reproduces it), and
   runs the sampler with the model card's quality
