@@ -3,7 +3,7 @@ import torch
 
 from conftest import EOS_ID, MASK_ID, VOCAB
 from dlmcw.kgw import green_lists
-from dlmcw.sampler import Decoder, block_attention_mask, generate
+from dlmcw.sampler import Decoder, block_attention_mask, generate, self_correct
 from dlmcw.watermark import gumbel_noise, score_tokens
 
 KEY = b"sampler-key"
@@ -292,3 +292,60 @@ def test_token_probs_replay_each_tokens_last_write(tiny_model, prompt, settings)
     assert any(gen.token_keyed) == (key is not None)
     if settings.get("editing_threshold") == 0.0:
         assert n_edits > 0  # the edit path was exercised
+
+
+def test_self_correct_finds_nothing_to_fix_in_a_decoded_answer(tiny_model, prompt):
+    """A block ends when an editing pass changes nothing, and with block-causal attention later blocks never
+    change what that pass read. So the editor run again over the decoder's final state edits nothing and reads
+    each answer block once."""
+    dec = Decoder(prompt, mask_id=MASK_ID, eos_id=EOS_ID, gen_length=48, block_length=16, editing_threshold=0.5)
+    attn = block_attention_mask(dec.num_blocks, 16, prompt.device)
+    position_ids = torch.arange(len(dec.x))[None]
+    with torch.no_grad():
+        while not dec.done:
+            end = dec.end
+            dec.step(tiny_model(dec.x[None, :end], attn[:, :, :end, :end], position_ids[:, :end])[0, dec.start : end])
+    gen, x = dec.result(), dec.x[: dec.end]
+    assert gen.visible_edits
+    n_prompt, n = prompt.shape[1], len(gen.tokens)
+    edited, edits, passes, _ = self_correct(tiny_model.rows, x, n_prompt, n, mask_id=MASK_ID, eos_id=EOS_ID,
+                                            block_length=16)
+    assert edits == 0 and torch.equal(edited, x)
+    assert passes == -(-(n_prompt + n) // 16) - n_prompt // 16
+
+
+def test_self_correct_rewrites_only_confident_answer_tokens(tiny_model):
+    """One token holds almost all the mass at each answer position, except at positions 3, 7, ... (uniform, far
+    below the threshold), and at position 10 that token is EOS. Block by block, each pass reading blocks 0..b,
+    the editor rewrites the confident positions and then makes a pass that changes nothing; the uniform ones
+    stay, the EOS proposal is counted but not written, and the prompt and the EOS after the answer stay."""
+    n_prompt, block, n = 10, 8, 20
+    target = 20 + torch.arange(n) % 5
+    target[10] = EOS_ID
+    vocab = torch.arange(VOCAB)
+    calls = []
+
+    def rows_fn(seq, attn, pos, rows):
+        calls.append((seq.shape[1], attn.shape[-1], rows[0].tolist()))
+        i = rows - n_prompt
+        logits = torch.where(vocab == target[i][..., None], 40.0, tiny_model.rows(seq, attn, pos, rows))
+        return logits.masked_fill((i % 4 == 3)[..., None], 0.0)
+
+    x = torch.full((32,), EOS_ID)
+    x[:n_prompt] = torch.arange(1, n_prompt + 1)
+    x[n_prompt : n_prompt + n] = 30 + torch.arange(n) % 7
+    settings = dict(mask_id=MASK_ID, eos_id=EOS_ID, block_length=block)
+    edited, edits, passes, eos = self_correct(rows_fn, x, n_prompt, n, **settings)
+    i = torch.arange(n)
+    sure = (i % 4 != 3) & (i != 10)
+    answer, before = edited[n_prompt : n_prompt + n], x[n_prompt : n_prompt + n]
+    assert torch.equal(answer[sure], target[sure]) and torch.equal(answer[~sure], before[~sure])
+    assert torch.equal(edited[:n_prompt], x[:n_prompt]) and torch.equal(edited[n_prompt + n :], x[n_prompt + n :])
+    assert (edits, passes, eos) == (int(sure.sum()), 6, 1)
+    assert calls == [(16, 16, list(range(10, 16)))] * 2 + [(24, 24, list(range(16, 24)))] * 2 + [
+        (32, 32, list(range(24, 30)))] * 2
+    assert torch.equal(self_correct(rows_fn, x, n_prompt, n, **settings, max_post_steps=1)[0], edited)
+    untouched = self_correct(rows_fn, x, n_prompt, n, **settings, editing_threshold=1.0)
+    assert torch.equal(untouched[0], x) and untouched[1:] == (0, 3, 0)
+    with pytest.raises(ValueError):
+        self_correct(rows_fn, x[:30], n_prompt, n, **settings)

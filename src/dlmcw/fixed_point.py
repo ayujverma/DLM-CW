@@ -6,7 +6,9 @@ detector pass, G_i(v) keyed Gumbel noise at answer position i (dlmcw.watermark.g
 prompt too, which the detector needs anyway, so different answers get independent noise). q~_i is q_i over the
 candidates (q_i(v) >= min_prob, the top token always; never EOS or the mask token, so the answer keeps its
 length) at temperature tau. With a gate, positions whose top probability is above it take the top token and
-carry no mark. The passes (`pass_`):
+carry no mark. Positions without a mark take the top token too, or with keep_unmarked keep the token they have:
+the match test never reads them, so either way the null is the same, and in the masked pass no read sees them.
+The passes (`pass_`):
   * "masked": mask answer positions 0, 2, 4, ... and read them, once. Watermarking fills them with T. The
     rest of the text is unchanged, so a detector that masks the same positions sees exactly the input the
     watermark saw: nothing to converge.
@@ -66,7 +68,7 @@ class FixedPoint:
 
     def __init__(self, model: RowsFn, length: int, n_prompt: int, n_tokens: int, *, vocab_size: int, mask_id: int,
                  eos_id: int, block_length: int, pass_: str = "masked", tau: float = 1.0, min_prob: float = 1e-3,
-                 gate: float | None = None, device: torch.device | str = "cpu"):
+                 gate: float | None = None, keep_unmarked: bool = False, device: torch.device | str = "cpu"):
         if pass_ not in PASSES or tau <= 0 or not 0 <= min_prob < 1 or not (gate is None or 0 < gate <= 1):
             raise ValueError(f"need pass_ in {PASSES}, tau > 0, 0 <= min_prob < 1 and 0 < gate <= 1, "
                              f"got {pass_}, {tau}, {min_prob}, {gate}")
@@ -74,6 +76,7 @@ class FixedPoint:
             raise ValueError(f"bad layout: length {length}, block {block_length}, prompt {n_prompt}, answer {n_tokens}")
         self.model, self.n_prompt, self.n_tokens, self.vocab_size = model, n_prompt, n_tokens, vocab_size
         self.mask_id, self.eos_id, self.pass_, self.tau, self.gate = mask_id, eos_id, pass_, tau, gate
+        self.keep_unmarked = keep_unmarked
         self.floor = math.log(min_prob) if min_prob > 0 else -math.inf
         self.attn = block_attention_mask(length // block_length, block_length, device)
         self.position_ids = torch.arange(length, device=device)[None]
@@ -127,7 +130,11 @@ class FixedPoint:
         return noise[(rows - self.n_prompt).to(noise.device)].to(device)
 
     def _t(self, x: torch.Tensor, rows: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
-        return torch.cat([self._update(logq, self._noise_at(noise, part, logq.device))[0] for part, logq in self._logq(x, rows)])
+        out = []
+        for part, logq in self._logq(x, rows):
+            t, free, _ = self._update(logq, self._noise_at(noise, part, logq.device))
+            out.append(torch.where(free, t, x[part]) if self.keep_unmarked else t)
+        return torch.cat(out)
 
     @torch.no_grad()
     def watermark(self, x: torch.Tensor, key: bytes, max_sweeps: int = 8,

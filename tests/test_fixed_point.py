@@ -10,7 +10,7 @@ from conftest import EOS_ID, MASK_ID, VOCAB, TinyBlockModel
 from dlmcw import capacity
 from dlmcw.detectors import match_p
 from dlmcw.fixed_point import FixedPoint
-from dlmcw.sampler import block_attention_mask, generate
+from dlmcw.sampler import block_attention_mask, generate, self_correct
 
 N_PROMPT, BLOCK = 10, 8
 
@@ -307,3 +307,57 @@ def test_context_seeded_null_is_exact_once_each_context_counts_once(answer):
     marks = fp.detect(repeated, keys, [s[0] for s in seeded])
     q, m = marks.q[marks.free], marks.matched[:, marks.free]
     assert m.sum(axis=1).var() > 2 * (q * (1 - q)).sum()
+
+
+@pytest.mark.parametrize("pass_", ["masked", "k2"])
+def test_keep_unmarked_leaves_positions_without_a_mark_alone(answer, pass_):
+    """At answer positions 1, 4, 7, ... the model rules out every token but 7, so they carry no mark. A pass sets
+    them to 7, or with keep_unmarked leaves the token they have; the rest still matches T for the detector. In
+    the masked pass no read sees those positions, so the marks are the very same either way."""
+    model, x0, n = answer
+    vocab = torch.arange(VOCAB)
+
+    def ruled_out(seq, attn, p, rows):
+        logits = model.rows(seq, attn, p, rows)
+        return logits.masked_fill(((rows - N_PROMPT) % 3 == 1)[..., None] & (vocab != 7), -torch.inf)
+
+    i = torch.arange(n)
+    one = (i % 3 == 1) & ((i % 2 == 0) if pass_ == "masked" else True)  # the ruled-out positions a pass writes
+    native = x0[N_PROMPT : N_PROMPT + n]
+    assert (native[one] != 7).any()
+    top, keep = make(ruled_out, x0, n, pass_=pass_), make(ruled_out, x0, n, pass_=pass_, keep_unmarked=True)
+    for key in (b"key-1", b"key-2"):
+        x_top, (x_keep, _, converged) = top.watermark(x0, key)[0], keep.watermark(x0, key)
+        assert converged
+        assert (x_top[N_PROMPT : N_PROMPT + n][one] == 7).all()
+        assert torch.equal(x_keep[N_PROMPT : N_PROMPT + n][one], native[one])
+        marks = keep.detect(x_keep, [key])
+        assert not marks.free[one.numpy()[marks.positions]].any()
+        assert marks.free.any() and marks.matched[0][marks.free].all()
+        if pass_ == "masked":
+            other = top.detect(x_top, [key])
+            assert np.array_equal(other.free, marks.free)
+            assert np.array_equal(other.q[marks.free], marks.q[marks.free])
+            assert other.matched[0][marks.free].all()
+
+
+def test_gated_k1_watermark_leaves_the_editor_nothing_to_change(answer):
+    """With the gate at the editing threshold, a converged k1 watermark is a fixed point of LLaDA's editor: the
+    marks sit where the top probability is at most the threshold, which the editor never overrules, and every
+    other position holds the top token, which is what the editor would write. So editing changes nothing and
+    the detector still matches every mark. An ungated (k2) watermark does get edited."""
+    model, x0, n = answer
+    rows_fn = copying(model, 5.0)  # the copying model has k1 fixed points
+    gated, plain = make(rows_fn, x0, n, pass_="k1", gate=0.5), make(rows_fn, x0, n, pass_="k2")
+    edit = dict(mask_id=MASK_ID, eos_id=EOS_ID, block_length=BLOCK, editing_threshold=0.5)
+    plain_edits = 0
+    for k in range(4):
+        key = f"key-{k}".encode()
+        x, _, converged = gated.watermark(x0, key)
+        assert converged and not torch.equal(x, x0)
+        edited, edits, _, _ = self_correct(rows_fn, x, N_PROMPT, n, **edit)
+        assert edits == 0 and torch.equal(edited, x)
+        marks = gated.detect(x, [key])
+        assert marks.free.any() and marks.matched[0][marks.free].all()
+        plain_edits += self_correct(rows_fn, plain.watermark(x0, key)[0], N_PROMPT, n, **edit)[1]
+    assert plain_edits > 0

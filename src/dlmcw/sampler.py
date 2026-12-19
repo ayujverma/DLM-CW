@@ -36,6 +36,8 @@ every committed token, as in the published setting.
 Batching (`generate_batch`) runs many sequences through one forward pass per step. Each sequence keeps
 its own state and makes the same decisions as `generate` would on the same logits; only the forward pass
 is shared, so results can differ from `generate` by floating-point rounding in the model, not by logic.
+`self_correct` runs the editor alone over a finished answer, as decoding does on each block once its masks
+are gone (to see what self-correction does to an answer watermarked after decoding).
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -374,3 +376,50 @@ def generate_batch(
             else:
                 still.append((i, d))
         active = still
+
+
+@torch.no_grad()
+def self_correct(
+    model: BatchModelFn,
+    x: torch.Tensor,
+    n_prompt: int,
+    n_tokens: int,
+    *,
+    mask_id: int,
+    eos_id: int,
+    block_length: int = 32,
+    editing_threshold: float = 0.5,
+    max_post_steps: int = 16,
+) -> tuple[torch.Tensor, int, int, int]:
+    """`Decoder`'s editor run over a finished answer: positions n_prompt .. n_prompt + n_tokens - 1 of `x`, which
+    holds whole blocks. As decoding does once a block has no masks left, block by block each pass reads blocks
+    0..b and overwrites every answer position of block b whose top token (mask token excluded) differs and has
+    probability above `editing_threshold`, until a pass edits nothing or `max_post_steps` passes have run. The
+    proposals are the model's own, so the editor cannot see a watermark, as with scope "commit". Unlike decoding
+    it never writes EOS and leaves the positions after the answer alone, so the answer keeps its length.
+    Returns (edited copy of x, tokens overwritten, forward passes, answer positions where the editor's proposal
+    was EOS and was skipped)."""
+    end_answer = n_prompt + n_tokens
+    if len(x) % block_length or not 0 <= n_prompt < end_answer <= len(x):
+        raise ValueError(f"bad layout: length {len(x)}, block {block_length}, prompt {n_prompt}, answer {n_tokens}")
+    x = x.clone()
+    attn = block_attention_mask(len(x) // block_length, block_length, x.device)
+    position_ids = torch.arange(len(x), device=x.device)[None]
+    mask = torch.tensor([mask_id], device=x.device)
+    wants_eos = torch.zeros(len(x), dtype=torch.bool, device=x.device)
+    edits = passes = 0
+    for b in range(n_prompt // block_length, -(-end_answer // block_length)):
+        end = (b + 1) * block_length
+        rows = torch.arange(max(b * block_length, n_prompt), min(end, end_answer), device=x.device)
+        for _ in range(max_post_steps):
+            logits = model(x[None, :end], attn[:, :, :end, :end], position_ids[:, :end], rows[None])[0]
+            passes += 1
+            prob, tok = torch.softmax(logits.index_fill(-1, mask, -torch.inf), dim=-1).max(dim=-1)
+            confident = prob > editing_threshold
+            wants_eos[rows[confident & (tok == eos_id)]] = True
+            edit = confident & (tok != x[rows]) & (tok != eos_id)
+            if not edit.any():
+                break
+            x[rows[edit]] = tok[edit]
+            edits += int(edit.sum())
+    return x, edits, passes, int(wants_eos.sum())

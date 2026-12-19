@@ -4,6 +4,7 @@ whether the code still passes, whether polishing converges, and how strong the m
 
   python scripts/fixed_point_probe.py --task humaneval --answers runs/humaneval/shard0.jsonl --out runs/fixed_point/humaneval.jsonl
   python scripts/fixed_point_probe.py --summarize runs/fixed_point/humaneval.jsonl
+  python scripts/fixed_point_probe.py --repair --task humaneval --answers ... --out runs/fixed_point/humaneval_repair.jsonl
 
 Each (answer, setting) row holds the native answer under NULL_KEYS random keys (its p-values give the
 false-positive rate, and its match counts check Theorem 1: they should average sum q~(x_i)) and one entry per
@@ -14,6 +15,14 @@ answer alone; positions with the same neighbours count once, within an answer an
 keeps the null exact. Each watermarked answer is detected twice: on the same sequence shape as the
 watermark pass, and with one more block of EOS appended, which leaves the text alone but changes the bf16
 arithmetic, as a detector on other hardware or in another batch would. Reruns skip rows already in --out.
+
+--repair asks the project's question: when self-correction fixes a watermarked answer, does the fix come out
+correct and still watermarked? Each watermarked answer then also goes through LLaDA's own editor, which cannot see
+the watermark (dlmcw.sampler.self_correct, block by block as decoding runs it), and is graded and detected again.
+The settings there leave unmarked positions at the native token (FixedPoint keep_unmarked), except "k1-gated":
+the k1 pass with the gate at the editing threshold, so marks sit only where the editor is too unsure to overrule
+them and every other position takes the top token, as the editor would. The native answer goes through the editor
+too (the control: what editing alone does to pass@1). The null is unchanged: any text made without the key.
 """
 
 from __future__ import annotations
@@ -32,11 +41,13 @@ from dlmcw import capacity
 from dlmcw.detectors import fisher, match_p
 from dlmcw.fixed_point import FixedPoint, Marks, first_of_each
 from dlmcw.llada import MODEL_ID, QUALITY, LLaDA21
+from dlmcw.sampler import self_correct
 from dlmcw.watermark import gumbel_noise
 from evaluate import DEFAULT_DATA, load_problems
 
 SETTINGS = [("masked", 0.7), ("masked", 1.0), ("masked", 1.3), ("masked-context", 1.0), ("k2", 1.0), ("k2", 1.3),
             ("k1", 1.0)]
+REPAIR_SETTINGS = [("masked", 1.0), ("masked", 1.3), ("masked-context", 1.0), ("k2", 1.0), ("k1-gated", 1.0)]
 MIN_PROB = 1e-3
 NULL_KEYS = 4
 
@@ -47,6 +58,35 @@ def evidence(marks: Marks, k: int, rng: np.random.Generator, first: np.ndarray |
     q, m = marks.q[keep], marks.matched[k][keep]
     return {"p": match_p(q, m, rng), "matched": int(m.sum()), "free": int(len(q)),
             "bits": round(float(-np.log2(q[m]).sum()), 4)}
+
+
+def detect_text(fp: FixedPoint, x: torch.Tensor, key: bytes, noise: torch.Tensor, context: bool,
+                rng: np.random.Generator) -> dict:
+    """The match test on one text, as a detector with only the key and the text runs it: context seeds are
+    rebuilt from the text. With context seeds also the marks (context id, q~, matched), to pool answers by."""
+    ids = first = None
+    if context:
+        noise, ids, first = fp.context_noise(x, key)
+    marks = fp.detect(x, [key], [noise])
+    out = evidence(marks, 0, rng, first)
+    if context:
+        out["pool"] = [[ids[j], float(f"{marks.q[j]:.7g}"), int(marks.matched[0, j])]
+                       for j in np.flatnonzero(marks.free & first)]
+    return out
+
+
+def edit(llada: LLaDA21, problem: dict, x: torch.Tensor, n_prompt: int, native: list[int], before: list[int],
+         before_correct: bool | None) -> tuple[torch.Tensor, dict]:
+    """LLaDA's editor over the answer in x (dlmcw.sampler.self_correct), regraded only if it changed the answer
+    (`before`, graded `before_correct`). Changed tokens are counted against the native answer."""
+    x, edits, passes, eos = self_correct(
+        llada.forward_rows, x, n_prompt, len(native), mask_id=llada.mask_id, eos_id=llada.eos_id,
+        block_length=QUALITY["block_length"], editing_threshold=QUALITY["editing_threshold"],
+        max_post_steps=QUALITY["max_post_steps"])
+    tokens = x[n_prompt : n_prompt + len(native)].tolist()
+    correct = before_correct if tokens == before else problem["grade"](llada.decode(tokens))["correct"]
+    return x, {"tokens": tokens, "changed": sum(a != b for a, b in zip(tokens, native)), "correct": correct,
+               "edits": edits, "passes": passes, "eos_skipped": eos}
 
 
 def run(args: argparse.Namespace) -> None:
@@ -60,8 +100,12 @@ def run(args: argparse.Namespace) -> None:
         text = out.read_text()
         if not text.endswith("\n"):  # killed mid-write: drop the partial row
             out.write_text(text := text[: text.rfind("\n") + 1])
-        done = {(r["index"], r["pass"], r["tau"]) for r in map(json.loads, text.splitlines())}
-    todo = [(r, [s for s in SETTINGS if (r["index"], *s) not in done]) for r in rows if r["tokens"]]
+        old = [json.loads(line) for line in text.splitlines()]
+        if any(("native_repaired" in r) != args.repair for r in old):
+            raise SystemExit(f"{out} holds rows {'without' if args.repair else 'with'} --repair: use another --out")
+        done = {(r["index"], r["pass"], r["tau"]) for r in old}
+    settings_list = REPAIR_SETTINGS if args.repair else SETTINGS
+    todo = [(r, [s for s in settings_list if (r["index"], *s) not in done]) for r in rows if r["tokens"]]
     todo = [(r, settings) for r, settings in todo if settings]
     if not todo:
         print("nothing to do")
@@ -80,11 +124,16 @@ def run(args: argparse.Namespace) -> None:
             null_keys = [f"null-{r['index']}-{j}".encode() for j in range(NULL_KEYS)]
             keys = [f"fp-{r['index']}-{k}".encode() for k in range(args.keys)]
             noise = {k: gumbel_noise(k, list(range(n)), vocab) for k in null_keys + keys}  # on the CPU, shared
+            if args.repair:  # the control: the editor over the unwatermarked answer
+                native_edited = edit(llada, problem, x0, n_prompt, r["tokens"], r["tokens"], r["correct"])[1]
+                del native_edited["tokens"]
             for pass_, tau in settings:
                 t0 = time.time()
-                context = pass_ == "masked-context"
+                context, gated = pass_ == "masked-context", pass_ == "k1-gated"
                 kw = dict(vocab_size=vocab, mask_id=llada.mask_id, eos_id=llada.eos_id, block_length=block,
-                          pass_="masked" if context else pass_, tau=tau, min_prob=MIN_PROB, device=x0.device)
+                          pass_={"masked-context": "masked", "k1-gated": "k1"}.get(pass_, pass_), tau=tau,
+                          min_prob=MIN_PROB, gate=QUALITY["editing_threshold"] if gated else None,
+                          keep_unmarked=args.repair and not gated, device=x0.device)
                 fp = FixedPoint(llada.forward_rows, len(x0), n_prompt, n, **kw)
                 other_shape = FixedPoint(llada.forward_rows, len(x0) + block, n_prompt, n, **kw)
                 rng = np.random.default_rng(zlib.crc32(f"{r['index']}/{pass_}/{tau}".encode()))
@@ -101,33 +150,32 @@ def run(args: argparse.Namespace) -> None:
                 for k, key in enumerate(wk):
                     x, sweeps, converged = fp.watermark(x0, key, noise=nz[key])
                     tokens = x[n_prompt : n_prompt + n].tolist()
-                    wide = torch.cat([x, eos_block])
-                    if context:
-                        same_nz, ids, same_first = fp.context_noise(x, key)
-                        wide_nz, _, wide_first = other_shape.context_noise(wide, key)
-                    else:
-                        same_nz, same_first, wide_nz, wide_first = nz[key], None, nz[key], None
-                    marks = fp.detect(x, [key], [same_nz])
-                    same = evidence(marks, 0, rng, same_first)
-                    shape = evidence(other_shape.detect(wide, [key], [wide_nz]), 0, rng, wide_first)
+                    same = detect_text(fp, x, key, nz[key], context, rng)
+                    pool = same.pop("pool", None)  # to pool answers counting each context id once
+                    shape = detect_text(other_shape, torch.cat([x, eos_block]), key, nz[key], context, rng)
                     marked.append({"key": k, "sweeps": sweeps, "converged": converged, "tokens": tokens,
                                    "changed": sum(a != b for a, b in zip(tokens, r["tokens"])),
                                    "correct": problem["grade"](llada.decode(tokens))["correct"], **same,
                                    "p_other_shape": shape["p"], "matched_other_shape": shape["matched"]})
-                    if context:  # (context id, q~, matched) of the marks, to pool answers counting each id once
-                        marked[-1]["pool"] = [[ids[j], float(f"{marks.q[j]:.7g}"), int(marks.matched[0, j])]
-                                              for j in np.flatnonzero(marks.free & same_first)]
+                    if context:
+                        marked[-1]["pool"] = pool
+                    if args.repair:
+                        fixed, stats = edit(llada, problem, x, n_prompt, r["tokens"], tokens, marked[-1]["correct"])
+                        marked[-1]["repaired"] = {**stats, **detect_text(fp, fixed, key, nz[key], context, rng)}
                 keep = null.free if first is None else null.free & first
                 rec = {"index": r["index"], "id": r["id"], "pass": pass_, "tau": tau, "native_correct": r["correct"],
                        "n_tokens": n, "null_p": [e["p"] for e in nulls], "null_matched": [e["matched"] for e in nulls],
                        "null_expected": round(float(null.q[keep].sum()), 4), "marked": marked,
                        "seconds": round(time.time() - t0, 3)}
+                if args.repair:
+                    rec["native_repaired"] = native_edited
                 f.write(json.dumps(rec) + "\n")
                 f.flush()
                 print(f"{r['id']} {pass_} tau={tau} " + "; ".join(
                     f"sweeps {m['sweeps']}{'' if m['converged'] else '!'} changed {m['changed']} correct {m['correct']} "
-                    f"{m['bits']:.1f} bits p={m['p']:.2g} (other shape {m['p_other_shape']:.2g})" for m in marked)
-                    + f" {rec['seconds']:.0f}s", flush=True)
+                    f"{m['bits']:.1f} bits p={m['p']:.2g} (other shape {m['p_other_shape']:.2g})"
+                    + (f", edited: {e['edits']} edits, correct {e['correct']} p={e['p']:.2g}" if (e := m.get("repaired")) else "")
+                    for m in marked) + f" {rec['seconds']:.0f}s", flush=True)
 
 
 def pooled_p(rs: list[dict], group, context: bool, rng: np.random.Generator) -> float:
@@ -141,9 +189,24 @@ def pooled_p(rs: list[dict], group, context: bool, rng: np.random.Generator) -> 
     return match_p(np.array([e[1] for e in pool])[keep], np.array([e[2] for e in pool], dtype=bool)[keep], rng, n=2000)
 
 
+def pooled_tpr(rs: list[dict], context: bool, rng: np.random.Generator) -> list[str]:
+    """TPR at 1% FPR (percent) of 3, 5 and 8 answers pooled, over 2000 random groups each."""
+    out = []
+    for size in (3, 5, 8):
+        if len(rs) < size:
+            out.append("-")
+            continue
+        hits = [pooled_p(rs, rng.choice(len(rs), size, replace=False), context, rng) <= 0.01 for _ in range(2000)]
+        out.append(f"{100 * np.mean(hits):.1f}")
+    return out
+
+
 def summarize(paths: list[str], seed: int) -> None:
     recs = [r for p in paths for r in map(json.loads, Path(p).read_text().splitlines())]
     rng = np.random.default_rng(seed)
+    if recs and "native_repaired" in recs[0]:
+        summarize_repair(recs, rng)
+        return
     pct = lambda x: f"{100 * x:.1f}"  # noqa: E731
     graded = bool(recs) and recs[0]["native_correct"] is not None  # code; prose has no right answer
     print("Quality: pass@1 of the native answers and of every watermarked version (one per key), and how the\n"
@@ -177,14 +240,7 @@ def summarize(paths: list[str], seed: int) -> None:
         p = np.array([m["p"] for m in ms])
         bits = [m["bits"] for m in ms]
         kept = sum(m["matched_other_shape"] for m in ms) / max(1, sum(m["matched"] for m in ms))
-        pooled = []
-        for size in (3, 5, 8):
-            if len(rs) < size:
-                pooled.append("-")
-                continue
-            hits = [pooled_p(rs, rng.choice(len(rs), size, replace=False), pass_ == "masked-context", rng) <= 0.01
-                    for _ in range(2000)]
-            pooled.append(pct(np.mean(hits)))
+        pooled = pooled_tpr(rs, pass_ == "masked-context", rng)
         null = np.array([q for r in rs for q in r["null_p"]])
         observed = statistics.mean(m for r in rs for m in r["null_matched"])
         expected = statistics.mean(r["null_expected"] for r in rs)
@@ -193,6 +249,57 @@ def summarize(paths: list[str], seed: int) -> None:
               f"{pct(np.mean(p <= 0.01))} / {pct(np.mean(p <= 0.05))} | "
               f"{pct(np.mean(np.array([m['p_other_shape'] for m in ms]) <= 0.01))} | {pct(kept)} | {' / '.join(pooled)} | "
               f"{pct(np.mean(null <= 0.01))} / {pct(np.mean(null <= 0.05))} | {observed:.2f} / {expected:.2f} | {joint} |")
+
+
+def summarize_repair(recs: list[dict], rng: np.random.Generator) -> None:
+    """--repair rows: every watermarked answer before and after LLaDA's editor, and the native answer after it."""
+    pct = lambda x: f"{100 * x:.1f}"  # noqa: E731
+    mean = statistics.mean
+    graded = recs[0]["native_correct"] is not None
+    print("Self-correction after the watermark: pass@1 of the native answers, of the native answers after LLaDA's\n"
+          "editor (the control), and of every watermarked answer (one per key) before and after the editor; tokens\n"
+          "that differ from the native answer; the editor's edits per answer; answers where it proposed EOS, which\n"
+          "is not written.\n")
+    print("| pass | tau | answers | native pass@1 | native, edited | watermarked | watermarked, edited | "
+          "right to wrong: watermarked / edited | changed tokens: watermarked / edited | "
+          "edits: native / watermarked | EOS skipped | converged |")
+    print("| --- | ---: |" + " ---: |" * 10)
+    table = []
+    for pass_, tau in REPAIR_SETTINGS:
+        rs = [r for r in recs if (r["pass"], r["tau"]) == (pass_, tau)]
+        if not rs:
+            continue
+        pairs = [(r["native_correct"], m) for r in rs for m in r["marked"]]
+        ms = [m for _, m in pairs]
+        es = [m["repaired"] for m in ms]
+        quality = "- | - | - | - | -"
+        if graded:
+            quality = " | ".join([pct(mean(r["native_correct"] for r in rs)),
+                                  pct(mean(r["native_repaired"]["correct"] for r in rs)),
+                                  pct(mean(m["correct"] for m in ms)), pct(mean(e["correct"] for e in es)),
+                                  f"{pct(mean(c and not m['correct'] for c, m in pairs))} / "
+                                  f"{pct(mean(c and not m['repaired']['correct'] for c, m in pairs))}"])
+        print(f"| {pass_} | {tau} | {len(rs)} | {quality} | "
+              f"{mean(m['changed'] for m in ms):.2f} / {mean(e['changed'] for e in es):.2f} | "
+              f"{mean(r['native_repaired']['edits'] for r in rs):.2f} / {mean(e['edits'] for e in es):.2f} | "
+              f"{pct(mean(e['eos_skipped'] > 0 for e in es))} | {pct(mean(m['converged'] for m in ms))} |")
+        table.append((pass_, tau, rs, ms, es))
+    print("\nDetection before and after the editor: TPR at 1% / 5% FPR per answer, exact null (the native answers\n"
+          "under random keys); matches after editing over matches before; pooled answers as in the probe summary.\n")
+    print("| pass | tau | TPR@1: watermarked / edited | TPR@5, edited | matches after / before | "
+          "pooled 3 / 5 / 8, edited: TPR@1 | null FPR@1 / @5 | correct and detected@1: watermarked / edited |")
+    print("| --- | ---: |" + " ---: |" * 6)
+    for pass_, tau, rs, ms, es in table:
+        p, pe = np.array([m["p"] for m in ms]), np.array([e["p"] for e in es])
+        kept = sum(e["matched"] for e in es) / max(1, sum(m["matched"] for m in ms))
+        pooled = pooled_tpr([{"marked": [m["repaired"] for m in r["marked"]]} for r in rs], pass_ == "masked-context", rng)
+        null = np.array([q for r in rs for q in r["null_p"]])
+        joint = "-"
+        if graded:
+            joint = (f"{pct(mean(bool(m['correct']) and m['p'] <= 0.01 for m in ms))} / "
+                     f"{pct(mean(bool(e['correct']) and e['p'] <= 0.01 for e in es))}")
+        print(f"| {pass_} | {tau} | {pct(np.mean(p <= 0.01))} / {pct(np.mean(pe <= 0.01))} | {pct(np.mean(pe <= 0.05))} | "
+              f"{pct(kept)} | {' / '.join(pooled)} | {pct(np.mean(null <= 0.01))} / {pct(np.mean(null <= 0.05))} | {joint} |")
 
 
 def main() -> None:
@@ -208,7 +315,8 @@ def main() -> None:
     ap.add_argument("--condition", default="clean_on", help="which rows of --answers are the native answers")
     ap.add_argument("--keys", type=int, default=3, help="watermark keys per answer and setting")
     ap.add_argument("--limit", type=int, default=0, help="first N native answers (0 = all)")
-    ap.add_argument("--out", help="JSONL to append to (default: runs/fixed_point/<task>.jsonl)")
+    ap.add_argument("--repair", action="store_true", help="also run LLaDA's editor over every watermarked answer")
+    ap.add_argument("--out", help="JSONL to append to (default: runs/fixed_point/<task>.jsonl, or <task>_repair.jsonl)")
     args = ap.parse_args()
     if args.summarize:
         summarize(args.summarize, args.seed)
@@ -216,7 +324,7 @@ def main() -> None:
     if not args.answers:
         ap.error("--answers is required (or --summarize)")
     args.data = args.data or DEFAULT_DATA[args.task]
-    args.out = args.out or f"runs/fixed_point/{args.task}.jsonl"
+    args.out = args.out or f"runs/fixed_point/{args.task}{'_repair' if args.repair else ''}.jsonl"
     run(args)
 
 
