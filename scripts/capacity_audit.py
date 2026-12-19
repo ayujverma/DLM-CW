@@ -7,7 +7,7 @@ Reads the --condition rows (default clean_on: greedy with editing, the model car
 scripts/evaluate.py output, runs both detector passes on each answer and writes its spots, one JSON line per
 answer (reruns skip answers already in --out). --summarize prints, for tau 0.7 / 1.0 / 1.3 and gate none /
 0.5, the bits each answer can carry, the expected number of changed tokens and the predicted detection
-rates, then the doc's go/no-go rule.
+rates, then, for code, the doc's go/no-go rule.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from evaluate import DEFAULT_DATA, load_problems
 TAUS = (0.7, 1.0, 1.3)
 GATES = (None, 0.5)
 ALPHAS = (0.05, 0.01)
+POOLS = (3, 5, 8)  # answers pooled (Lambdas summed); the doc's rule uses 3
 RULES = ("any text", "native null")
 
 
@@ -79,20 +80,23 @@ def pct(x: float) -> str:
 
 def summarize(paths: list[str], min_prob: float, eta: float, n_samples: int, seed: int) -> None:
     recs = list({r["index"]: r for r in read_rows(paths)}.values())
+    code = bool(recs) and recs[0]["correct"] is not None
     subsets = [("all", recs)]
-    if recs and recs[0]["correct"] is not None and any(r["correct"] for r in recs):
+    if code and any(r["correct"] for r in recs):
         subsets.append(("correct", [r for r in recs if r["correct"]]))
     rng = np.random.default_rng(seed)
     print(f"{len(recs)} answers. Candidates: q >= {min_prob}; slip rate eta {eta}; {n_samples} draws per answer. "
           "Detection is predicted for a perfect fixed point; 'any text' controls false positives for every text, "
-          "'native null' only for texts like the native answers (dlmcw.capacity).\n")
+          "'native null' only for texts like the native answers (dlmcw.capacity). k1 is optimistic: a changed "
+          "token stays visible at its own position, which can move the detector's q there.\n")
     print("Full-context entropy per answer, tau 1, whole vocabulary (bits, mean / median):")
     for name, rs in subsets:
         line = ", ".join(f"{p} {statistics.mean(e):.2f} / {statistics.median(e):.2f}"
                          for p in ("k1", "k2") for e in [[r["passes"][p]["entropy_bits"] for r in rs]])
         print(f"  {name} ({len(rs)}): {line}")
+    pools = "/".join(map(str, POOLS))
     print("\n| answers | pass | tau | gate | bits mean / median | expected changes | "
-          + " | ".join(f"{rule}, {pool}: TPR@5 / @1" for rule in RULES for pool in ("1 answer", "3 pooled")) + " |")
+          + " | ".join(f"{rule}, 1 answer: TPR@5 / @1 | {rule}, {pools} pooled: TPR@1" for rule in RULES) + " |")
     print("| --- | --- | ---: | --- | ---: | ---: |" + " ---: |" * 4)
     results = []
     for name, rs in subsets:
@@ -103,39 +107,44 @@ def summarize(paths: list[str], min_prob: float, eta: float, n_samples: int, see
                     ev = [capacity.evidence(free, forced) for free, forced in spots]
                     sims = [capacity.simulate(free, eta, n_samples, rng) for free, _ in spots]
                     lam1, lam0 = [s[0] for s in sims], [s[1] for s in sims]
-                    det = {(pool, a): capacity.detection(lam1, lam0, a, pool, rng) for pool in (1, 3) for a in ALPHAS}
+                    det = {(1, a): capacity.detection(lam1, lam0, a, 1, rng) for a in ALPHAS}
+                    det |= {(n, 0.01): capacity.detection(lam1, lam0, 0.01, n, rng) for n in POOLS}
                     bits = [b for b, _ in ev]
                     changes = statistics.mean(c for _, c in ev)
-                    cells = [f"{pct(det[pool, 0.05][rule])} / {pct(det[pool, 0.01][rule])}"
-                             for rule in RULES for pool in (1, 3)]
+                    cells = [f"{pct(det[1, 0.05][rule])} / {pct(det[1, 0.01][rule])} | "
+                             + " / ".join(pct(det[n, 0.01][rule]) for n in POOLS) for rule in RULES]
                     print(f"| {name} | {p} | {tau} | {gate or 'none'} | {statistics.mean(bits):.2f} / "
                           f"{statistics.median(bits):.2f} | {changes:.2f} | " + " | ".join(cells) + " |")
                     results.append(dict(answers=name, pass_=p, tau=tau, gate=gate, changes=changes, det=det,
                                         entropy=statistics.mean(r["passes"][p]["entropy_bits"] for r in rs)))
-    print_rule([r for r in results if r["answers"] == "all"])
+    if code:
+        print_rule([r for r in results if r["answers"] == "all"])
 
 
 def print_rule(results: list[dict]) -> None:
-    """The doc's go/no-go rule (written for HumanEval+), on all answers, under each false-positive rule."""
+    """The doc's go/no-go rule for code, on all answers, per pass and under each false-positive rule."""
 
-    def label(r: dict, pool: int, rule: str) -> str:
-        return (f"{r['pass_']}, tau {r['tau']}, gate {r['gate'] or 'none'}: {pct(r['det'][pool, 0.01][rule])} "
-                f"at 1% FPR, {r['changes']:.2f} changes")
+    def label(r: dict, n: int, rule: str) -> str:
+        return (f"tau {r['tau']}, gate {r['gate'] or 'none'}: {pct(r['det'][n, 0.01][rule])} at 1% FPR"
+                f"{'' if n == 1 else f' with {n} answers pooled'}, {r['changes']:.2f} changes")
 
-    print("\nGo/no-go rule (from the watermark-design doc, all answers, at most 2 expected changes per answer):")
-    affordable = [r for r in results if r["changes"] <= 2]
-    for rule in RULES:
-        per = [r for r in affordable if r["det"][1, 0.01][rule] >= 0.40]
-        pooled = [r for r in affordable if r["det"][3, 0.01][rule] >= 0.90]
-        if per:
-            verdict = "build, per-answer detection passes (" + label(max(per, key=lambda r: r["det"][1, 0.01][rule]), 1, rule)
-        elif pooled:
-            verdict = "build with pooled detection over 3 answers (" + label(min(pooled, key=lambda r: r["changes"]), 3, rule)
-        elif affordable:
-            verdict = "neither branch passes (best pooled: " + label(max(affordable, key=lambda r: r["det"][3, 0.01][rule]), 3, rule)
-        else:
-            verdict = "neither branch passes (no setting stays within 2 changes"
-        print(f"  {rule}: {verdict})")
+    print("\nGo/no-go rule for code (watermark-design doc; all answers; at most 2 expected changes per answer):")
+    for p in ("k1", "k2"):
+        affordable = [r for r in results if r["pass_"] == p and r["changes"] <= 2]
+        for rule in RULES:
+            per = [r for r in affordable if r["det"][1, 0.01][rule] >= 0.40]
+            pooled = [r for r in affordable if r["det"][3, 0.01][rule] >= 0.90]
+            if per:
+                verdict = "build, per-answer detection passes (" + label(max(per, key=lambda r: r["det"][1, 0.01][rule]), 1, rule)
+            elif pooled:
+                verdict = "build with pooled detection (" + label(min(pooled, key=lambda r: r["changes"]), 3, rule)
+            elif affordable:
+                best = max(affordable, key=lambda r: r["det"][3, 0.01][rule])
+                verdict = "neither branch passes (best pooled: " + label(best, 3, rule) + "; " + ", ".join(
+                    f"{n} pooled {pct(best['det'][n, 0.01][rule])}" for n in POOLS[1:])
+            else:
+                verdict = "neither branch passes (no setting stays within 2 changes"
+            print(f"  {p}, {rule}: {verdict})")
     entropy = [f"{r['pass_']} {r['entropy']:.2f}" for r in results if r["tau"] == 1.0 and r["gate"] is None]
     print("  full-context entropy, mean bits per answer (drop for code if under about 2): " + ", ".join(entropy))
 
