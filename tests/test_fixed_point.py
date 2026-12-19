@@ -251,8 +251,10 @@ def test_long_answers_are_read_in_chunks_with_the_same_result(answer, pass_, mon
     chunked = make(spy, x0, n, pass_=pass_)
     assert torch.equal(chunked.watermark(x0, b"key-0")[0], x) and max(calls) == 5
     again = chunked.detect(x, [b"key-0", b"key-1"])
-    for field in ("positions", "entropy", "free", "q", "matched"):
-        assert np.allclose(getattr(again, field), getattr(marks, field), rtol=1e-6, atol=1e-9)
+    for field in ("positions", "free", "matched"):
+        assert np.array_equal(getattr(again, field), getattr(marks, field))
+    for field in ("entropy", "q"):  # a different row count can round float32 matmuls differently (seen on macOS)
+        assert np.allclose(getattr(again, field), getattr(marks, field), rtol=1e-5, atol=1e-9)
 
 
 def test_context_seeds_are_rebuilt_from_the_answer_alone(answer):

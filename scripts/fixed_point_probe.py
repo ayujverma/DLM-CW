@@ -110,7 +110,7 @@ def run(args: argparse.Namespace) -> None:
                     marks = fp.detect(x, [key], [same_nz])
                     same = evidence(marks, 0, rng, same_first)
                     shape = evidence(other_shape.detect(wide, [key], [wide_nz]), 0, rng, wide_first)
-                    marked.append({"key": k, "sweeps": sweeps, "converged": converged,
+                    marked.append({"key": k, "sweeps": sweeps, "converged": converged, "tokens": tokens,
                                    "changed": sum(a != b for a, b in zip(tokens, r["tokens"])),
                                    "correct": problem["grade"](llada.decode(tokens))["correct"], **same,
                                    "p_other_shape": shape["p"], "matched_other_shape": shape["matched"]})
@@ -170,7 +170,7 @@ def summarize(paths: list[str], seed: int) -> None:
     print("\nDetection: TPR at 1% / 5% FPR per answer, exact null (dlmcw.detectors.match_p); pooled answers by Fisher's\n"
           "method (masked-context: one match test over their marks, each context once); the null rows are the native\n"
           "answers under random keys.\n")
-    print("| pass | tau | bits mean / median | TPR@1 / @5 | TPR@1, other shape | matches kept, other shape | "
+    print("| pass | tau | bits mean / median | TPR@1 / @5 | TPR@1, other shape | matches, other shape / same shape | "
           "pooled 3 / 5 / 8: TPR@1 | null FPR@1 / @5 | null matches: observed / expected | correct and detected@1 |")
     print("| --- | ---: |" + " ---: |" * 8)
     for pass_, tau, rs, ms in table:

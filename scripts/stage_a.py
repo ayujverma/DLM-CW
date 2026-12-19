@@ -111,7 +111,8 @@ def summarize(paths: list[str]) -> None:
             groups[(r["condition"], r["scope"])].append(r)
     pct = lambda x: f"{100 * x:.1f}"  # noqa: E731
     print("Watermarked rows: TPR at 1% / 5% FPR with the detection key. Unwatermarked rows: false-positive rate at "
-          f"1% / 5% over the detection key and {NULL_KEYS} others (oracle: exact null, no rows).\n")
+          f"1% / 5% over the detection key and {NULL_KEYS} others. The oracle is a bound, not a detector anyone can run: "
+          "its p-value is 2^-bits of the keyed tokens (exact null, no rows).\n")
     print("| condition | scope | n | pass@1 | " + " | ".join(DETECTORS) + " | oracle bits mean / median | "
           "matched k1: observed / null | matched k2: observed / null |")
     print("| --- | --- |" + " ---: |" * (len(DETECTORS) + 5))
