@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from conftest import EOS_ID, MASK_ID, VOCAB
+from dlmcw.kgw import green_lists
 from dlmcw.sampler import block_attention_mask, generate
 from dlmcw.watermark import gumbel_noise, score_tokens
 
@@ -155,9 +156,9 @@ def two_slot(q_masked, q_filled):
     return model
 
 
-def run_two_slot(model, key, editing_threshold=None):
+def run_two_slot(model, key, editing_threshold=None, **kw):
     return generate(model, torch.tensor([[3, 4]]), mask_id=MASK8, eos_id=EOS8, gen_length=2, block_length=2,
-                    editing_threshold=editing_threshold, temperature=1.0, key=key)
+                    editing_threshold=editing_threshold, temperature=1.0, key=key, **kw)
 
 
 def test_keyed_threshold_commits_write_the_top_token():
@@ -200,3 +201,47 @@ def test_gumbel_scope_all_gates_commits_on_the_keyed_token():
                        editing_threshold=None, temperature=1.0, key=key, watermark_scope="all")
         assert out.tokens == [0, keyed] and out.n_forward == (1 if keyed == 1 else 2)
         assert run_two_slot(model, key).tokens == [0, 1]
+
+
+@pytest.mark.parametrize("threshold", [0.7, 1.0])
+@pytest.mark.parametrize("watermark", [dict(temperature=1.0, key=KEY), dict(kgw_key=KEY, kgw_scheme="prev"),
+                                       dict(kgw_key=KEY, kgw_scheme="position")])
+def test_scope_commit_without_editing_is_scope_all(tiny_model, prompt, threshold, watermark):
+    a, c = (run(tiny_model, prompt, editing_threshold=None, threshold=threshold, watermark_scope=scope, **watermark)
+            for scope in ("all", "commit"))
+    assert a.tokens == c.tokens and a.n_forward == c.n_forward
+
+
+def test_scope_commit_editor_ignores_the_gumbel_key():
+    """Slot 1 is a 60/40 fallback commit, so it holds the keyed token. The watermark-aware editor ("all")
+    keeps a keyed 2, because the same noise on the same distribution still picks 2; the blind editor
+    ("commit") turns it into the model's own top token 1 (p 0.6 > 0.5)."""
+    model = two_slot([0.6, 0.4], [0.6, 0.4])
+    reverted = 0
+    for i in range(300):
+        key = f"k{i}".encode()
+        aware, blind = (run_two_slot(model, key, editing_threshold=0.5, watermark_scope=s) for s in ("all", "commit"))
+        keyed = aware.tokens[1]
+        assert aware.edits == [] and blind.tokens == [0, 1]
+        assert [(e.position, e.old, e.new) for e in blind.edits] == ([(1, 2, 1)] if keyed == 2 else [])
+        reverted += keyed == 2
+    assert 80 < reverted < 160  # about 40% of 300 keys drew token 2
+
+
+def test_scope_commit_editor_ignores_the_green_list():
+    """Slot 1 is 60/40 for token 1. Where the green list (delta 2) has 2 green and 1 red, the biased proposal
+    is 2 at p 0.83, so both scopes commit 2 on the first pass; the aware editor ("all") keeps it and the
+    blind editor ("commit") turns it into the model's own top token 1."""
+    model = two_slot([0.6, 0.4], [0.6, 0.4])
+    swapped = 0
+    for i in range(300):
+        key = f"k{i}".encode()
+        green = green_lists(key, [1], VOCAB8, 0.25)[0]
+        to_two = bool(green[2] and not green[1])
+        aware, blind = (generate(model, torch.tensor([[3, 4]]), mask_id=MASK8, eos_id=EOS8, gen_length=2,
+                                 block_length=2, kgw_key=key, kgw_scheme="position", watermark_scope=s)
+                        for s in ("all", "commit"))
+        assert aware.tokens == [0, 2 if to_two else 1] and aware.edits == [] and blind.tokens == [0, 1]
+        assert [(e.position, e.old, e.new) for e in blind.edits] == ([(1, 2, 1)] if to_two else [])
+        swapped += to_two
+    assert 30 < swapped < 85  # about 0.25 * 0.75 of 300 keys
