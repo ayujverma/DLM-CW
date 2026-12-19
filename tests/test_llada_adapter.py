@@ -21,11 +21,24 @@ class FakeTokenizer:
 
 
 class FakeHFModel(TinyBlockModel):
-    """Hugging Face-level fake: like LLaDA2.1's remote code, the 4D mask is added to attention scores as-is."""
+    """Hugging Face-level fake: like LLaDA2.1's remote code, the 4D mask is added to attention scores as-is,
+    and the model is a backbone (`.model`, ending in the final norm) followed by `.lm_head`."""
 
     def forward(self, x, attention_mask, position_ids):
         assert attention_mask.dtype == torch.float32  # cast to the model dtype
         return SimpleNamespace(logits=self.logits(x, attention_mask[0, 0], position_ids))
+
+    @property
+    def model(self):
+        def backbone(x, attention_mask, position_ids):
+            assert attention_mask.dtype == torch.float32 and attention_mask.ndim == 4
+            self.last_backbone_mask = attention_mask
+            return (self.hidden(x, attention_mask, position_ids),)
+
+        return backbone
+
+    def lm_head(self, hidden):
+        return self.head_logits(hidden)
 
 
 def devices():
@@ -91,6 +104,40 @@ def test_default_mask_is_additive_block_causal():
     assert llada.model.last_mask[0, 0, 1].tolist() == [0.0, 0.0]
     llada.forward(torch.zeros(1, 2, dtype=torch.long), mask01, torch.arange(2)[None], hf_mask=True)
     assert torch.equal(llada.model.last_mask, mask01)  # Hugging Face generate passes 0/1 unchanged
+
+
+def decisions(g):
+    return g.tokens, g.hit_eos, g.n_forward, [(e.position, e.old, e.new, e.forward) for e in g.edits]
+
+
+@pytest.mark.parametrize("hf_mask", [False, True])
+def test_generate_many_matches_generate(hf_mask):
+    llada = make_adapter("cpu")
+    requests = [
+        (message, dict(editing=editing, gen_length=40, **extra))
+        for message in ("Hi", "What is 2 + 2? Show your work.", "Name a prime number below twenty, please.")
+        for editing in (False, True)
+        for extra in (dict(), dict(temperature=1.0, key=b"k"), dict(kgw_key=b"k", kgw_scheme="prev"))
+    ]
+    alone = [llada.generate(message, hf_mask=hf_mask, **kw) for message, kw in requests]
+    got = {j: (gen, seconds) for j, gen, seconds in llada.generate_many(requests, batch_size=4, hf_mask=hf_mask)}
+    assert sorted(got) == list(range(len(requests)))
+    assert [decisions(got[j][0]) for j in range(len(requests))] == [decisions(g) for g in alone]
+    assert all(seconds >= 0 for _, seconds in got.values())
+
+
+def test_batched_mask_is_additive_and_blocks_padding():
+    llada = make_adapter("cpu")
+    min_value = torch.finfo(torch.float32).min
+    mask = torch.tensor([[[[1, 0, -1], [1, 1, -1], [-1, -1, 1]]]], dtype=torch.int8)  # 2 real tokens, 1 padding
+    x, pos, rows = torch.zeros(1, 3, dtype=torch.long), torch.tensor([[0, 1, 0]]), torch.tensor([[0, 1]])
+    out = llada.forward_rows(x, mask, pos, rows)
+    assert out.shape == (1, 2, VOCAB) and out.dtype == torch.float32
+    seen = llada.model.last_backbone_mask[0, 0]
+    assert seen.tolist() == [[0, min_value, min_value], [0, 0, min_value], [min_value, min_value, 0]]
+    llada.forward_rows(x, mask, pos, rows, hf_mask=True)
+    seen = llada.model.last_backbone_mask[0, 0]  # 0/1 as Hugging Face generate passes them, padding blocked
+    assert seen.tolist() == [[1, 0, min_value], [1, 1, min_value], [min_value, min_value, 1]]
 
 
 def test_loads_without_hub_kernels(monkeypatch):

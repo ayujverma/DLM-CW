@@ -29,6 +29,9 @@ used for detection is the control. `watermark_scope` says which decisions see th
     mirrors native sampling, which with thresholds of 0.5 or more is random only in fallback commits.
 With `threshold=1.0` every commit is a fallback commit, one token per step, so both scopes watermark
 every token, as in the published setting.
+Batching (`generate_batch`) runs many sequences through one forward pass per step. Each sequence keeps
+its own state and makes the same decisions as `generate` would on the same logits; only the forward pass
+is shared, so results can differ from `generate` by floating-point rounding in the model, not by logic.
 Differences from the reference: the mask token is never proposed (so every step resolves at least one
 mask and the loop terminates), and greedy match with the reference is checked on the real model by
 scripts/smoke.py rather than guaranteed.
@@ -38,7 +41,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Iterable, Iterator
 
 import torch
 
@@ -47,6 +50,10 @@ from dlmcw.watermark import gumbel_noise
 
 # model(x, attention_mask, position_ids) -> logits of shape (1, len(x), vocab)
 ModelFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+# model(x, attention_mask, position_ids, rows) -> logits of shape (B, rows.shape[1], vocab) at `rows` of each
+# sequence. x is (B, L), right-padded; attention_mask is (B, 1, L, L) with 1 (attend), 0 (blocked by block
+# causality) or -1 (padding); a padding row attends only to itself, so no row is fully masked.
+BatchModelFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -110,141 +117,233 @@ def _entropy(logits: torch.Tensor, temperature: float) -> torch.Tensor:
     return -(logp.exp() * logp).nan_to_num().sum(dim=-1)
 
 
-@torch.no_grad()
-def generate(
-    model: ModelFn,
-    prompt_ids: torch.Tensor,
-    *,
-    mask_id: int,
-    eos_id: int,
-    gen_length: int = 512,
-    block_length: int = 32,
-    threshold: float = 0.7,
-    editing_threshold: float | None = 0.5,
-    max_post_steps: int = 16,
-    temperature: float = 0.0,
-    key: bytes | None = None,
-    seed: int | None = None,
-    kgw_key: bytes | None = None,
-    kgw_delta: float = 2.0,
-    kgw_gamma: float = 0.25,
-    kgw_scheme: str = "position",
-    watermark_scope: str = "fallback",
-) -> Generation:
-    """Generate from a (1, prompt_len) prompt. `editing_threshold=None` turns editing off.
+class Decoder:
+    """One sequence's refinement state, advanced one forward pass at a time by `generate` or `generate_batch`.
 
-    temperature 0 is greedy; temperature > 0 needs exactly one of `key` (keyed Gumbel noise, fixed per
-    position) or `seed` (fresh multinomial noise every step). `kgw_key` (greedy only) adds a green-list
-    bias, scheme "position" or "prev" (`dlmcw.kgw`). `watermark_scope` is "all" or "fallback" (module docstring).
+    Arguments are those of `generate`. After construction and after each `step`, either `done` is True or
+    the next forward pass is needed on `x[:end]`, with logits for positions `start:end`.
     """
-    if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
-        raise ValueError(f"prompt_ids must have shape (1, n), got {tuple(prompt_ids.shape)}")
-    if (prompt_ids == mask_id).any():
-        raise ValueError("prompt contains the mask token")
-    if mask_id == eos_id:
-        raise ValueError("mask_id and eos_id must differ")
-    if gen_length <= 0 or block_length <= 0 or max_post_steps < 0:
-        raise ValueError("need gen_length > 0, block_length > 0 and max_post_steps >= 0")
-    if not 0 <= threshold <= 1 or (editing_threshold is not None and not 0 <= editing_threshold <= 1):
-        raise ValueError("threshold and editing_threshold must be in [0, 1]")
-    if not math.isfinite(temperature) or temperature < 0:
-        raise ValueError(f"temperature must be finite and >= 0, got {temperature}")
-    if temperature == 0 and (key is not None or seed is not None):
-        raise ValueError("greedy decoding (temperature 0) takes neither a key nor a seed")
-    if temperature > 0 and (key is None) == (seed is None):
-        raise ValueError("temperature > 0 needs exactly one of key (keyed Gumbel) or seed (multinomial)")
-    if kgw_key is not None and (temperature != 0 or not math.isfinite(kgw_delta) or not 0 < kgw_gamma < 1):
-        raise ValueError("kgw_key needs greedy decoding, a finite kgw_delta and 0 < kgw_gamma < 1")
-    if kgw_scheme not in ("position", "prev") or watermark_scope not in ("all", "fallback"):
-        raise ValueError(f"unknown kgw_scheme {kgw_scheme!r} or watermark_scope {watermark_scope!r}")
-    watermarked = key is not None or kgw_key is not None
-    kgw_seed = prev_seed(kgw_key) if kgw_key is not None and kgw_scheme == "prev" else None
 
-    device = prompt_ids.device
-    n_prompt = prompt_ids.shape[1]
-    num_blocks = -(-(n_prompt + gen_length) // block_length)
-    total = num_blocks * block_length
-    rng = torch.Generator(device=device).manual_seed(seed) if seed is not None else None
+    def __init__(
+        self,
+        prompt_ids: torch.Tensor,
+        *,
+        mask_id: int,
+        eos_id: int,
+        gen_length: int = 512,
+        block_length: int = 32,
+        threshold: float = 0.7,
+        editing_threshold: float | None = 0.5,
+        max_post_steps: int = 16,
+        temperature: float = 0.0,
+        key: bytes | None = None,
+        seed: int | None = None,
+        kgw_key: bytes | None = None,
+        kgw_delta: float = 2.0,
+        kgw_gamma: float = 0.25,
+        kgw_scheme: str = "position",
+        watermark_scope: str = "fallback",
+    ):
+        if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1:
+            raise ValueError(f"prompt_ids must have shape (1, n), got {tuple(prompt_ids.shape)}")
+        if (prompt_ids == mask_id).any():
+            raise ValueError("prompt contains the mask token")
+        if mask_id == eos_id:
+            raise ValueError("mask_id and eos_id must differ")
+        if gen_length <= 0 or block_length <= 0 or max_post_steps < 0:
+            raise ValueError("need gen_length > 0, block_length > 0 and max_post_steps >= 0")
+        if not 0 <= threshold <= 1 or (editing_threshold is not None and not 0 <= editing_threshold <= 1):
+            raise ValueError("threshold and editing_threshold must be in [0, 1]")
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError(f"temperature must be finite and >= 0, got {temperature}")
+        if temperature == 0 and (key is not None or seed is not None):
+            raise ValueError("greedy decoding (temperature 0) takes neither a key nor a seed")
+        if temperature > 0 and (key is None) == (seed is None):
+            raise ValueError("temperature > 0 needs exactly one of key (keyed Gumbel) or seed (multinomial)")
+        if kgw_key is not None and (temperature != 0 or not math.isfinite(kgw_delta) or not 0 < kgw_gamma < 1):
+            raise ValueError("kgw_key needs greedy decoding, a finite kgw_delta and 0 < kgw_gamma < 1")
+        if kgw_scheme not in ("position", "prev") or watermark_scope not in ("all", "fallback"):
+            raise ValueError(f"unknown kgw_scheme {kgw_scheme!r} or watermark_scope {watermark_scope!r}")
+        self.mask_id, self.eos_id = mask_id, eos_id
+        self.gen_length, self.block_length = gen_length, block_length
+        self.threshold, self.editing_threshold, self.max_post_steps = threshold, editing_threshold, max_post_steps
+        self.temperature, self.key = temperature, key
+        self.kgw_key, self.kgw_delta, self.kgw_gamma = kgw_key, kgw_delta, kgw_gamma
+        self.kgw_seed = prev_seed(kgw_key) if kgw_key is not None and kgw_scheme == "prev" else None
+        self.watermarked = key is not None or kgw_key is not None
+        self.watermark_scope = watermark_scope
 
-    attn = block_attention_mask(num_blocks, block_length, device)
-    position_ids = torch.arange(total, device=device)[None]
-    x = torch.full((1, total), mask_id, dtype=torch.long, device=device)
-    x[:, :n_prompt] = prompt_ids
+        self.device = device = prompt_ids.device
+        self.n_prompt = n_prompt = prompt_ids.shape[1]
+        self.num_blocks = -(-(n_prompt + gen_length) // block_length)
+        self.rng = torch.Generator(device=device).manual_seed(seed) if seed is not None else None
+        self.x = torch.full((self.num_blocks * block_length,), mask_id, dtype=torch.long, device=device)
+        self.x[:n_prompt] = prompt_ids[0]
+        self.edits: list[Edit] = []
+        self.n_forward = 0
+        self.done = False
+        self._start_block(n_prompt // block_length)
+        self._next_forward()
 
-    edits: list[Edit] = []
-    n_forward = 0
-    for b in range(n_prompt // block_length, num_blocks):
-        start, end = b * block_length, (b + 1) * block_length
-        cur = x[:, :end]
-        block = x[0, start:end]  # view: writes go into x
-        in_prompt = torch.arange(start, end, device=device) < n_prompt
-        gen_pos = [max(i - n_prompt, 0) for i in range(start, end)]  # prompt slots are never written
-        noise = green = None
-        post_steps = 0
-        while True:
-            active = block == mask_id
-            if not active.any():
-                post_steps += 1
-            if post_steps > max_post_steps:
-                break
+    def _start_block(self, b: int) -> None:
+        self.b = b
+        self.start, self.end = b * self.block_length, (b + 1) * self.block_length
+        self.block = self.x[self.start : self.end]  # view: writes go into x
+        self.in_prompt = torch.arange(self.start, self.end, device=self.device) < self.n_prompt
+        self.gen_pos = [max(i - self.n_prompt, 0) for i in range(self.start, self.end)]  # prompt slots are never written
+        self.noise = self.green = None
+        self.post_steps = 0
 
-            logits = model(cur, attn[:, :, :end, :end], position_ids[:, :end])[0, start:end]
-            logits = logits.index_fill(-1, torch.tensor([mask_id], device=device), -torch.inf)
-            n_forward += 1
-            vocab = logits.shape[-1]
-            if key is not None and noise is None:
-                noise = gumbel_noise(key, gen_pos, vocab).to(device)
-            if kgw_key is None:
-                tok, tok_prob, tok_probs = propose(logits, temperature, noise, rng)
+    def _end_block(self) -> None:
+        generated = self.x[self.n_prompt : self.end]
+        if (not (generated == self.mask_id).any() and (generated == self.eos_id).any()) or self.b + 1 == self.num_blocks:
+            self.done = True
+        else:
+            self._start_block(self.b + 1)
+
+    def _next_forward(self) -> None:
+        """The loop-top check (count refinement-only passes), ending blocks until a forward pass is due."""
+        while not self.done:
+            if not (self.block == self.mask_id).any():
+                self.post_steps += 1
+            if self.post_steps <= self.max_post_steps:
+                return
+            self._end_block()
+
+    def step(self, logits: torch.Tensor) -> None:
+        """Apply one forward pass: `logits` has shape (block_length, vocab) for positions start:end."""
+        if self.done:
+            raise RuntimeError("step() on a finished Decoder")
+        mask_id, block, start, temperature = self.mask_id, self.block, self.start, self.temperature
+        active = block == mask_id
+        logits = logits.index_fill(-1, torch.tensor([mask_id], device=logits.device), -torch.inf)
+        self.n_forward += 1
+        vocab = logits.shape[-1]
+        if self.key is not None and self.noise is None:
+            self.noise = gumbel_noise(self.key, self.gen_pos, vocab).to(logits.device)
+        if self.kgw_key is None:
+            tok, tok_prob, tok_probs = propose(logits, temperature, self.noise, self.rng)
+        else:
+            if self.kgw_seed is not None:  # depends on the current block, so recomputed every step
+                prev = int(self.x[start - 1]) if start > 0 else None
+                bias = prev_bias(logits, block, prev, mask_id, self.kgw_seed, self.kgw_gamma, self.kgw_delta)
             else:
-                if kgw_seed is not None:  # depends on the current block, so recomputed every step
-                    prev = int(x[0, start - 1]) if start > 0 else None
-                    bias = prev_bias(logits, block, prev, mask_id, kgw_seed, kgw_gamma, kgw_delta)
-                else:
-                    if green is None:
-                        green = green_lists(kgw_key, gen_pos, vocab, kgw_gamma).to(device)
-                    bias = kgw_delta * green
-                tok, tok_prob, tok_probs = propose(logits + bias.to(logits.dtype), temperature, None, rng)
+                if self.green is None:
+                    self.green = green_lists(self.kgw_key, self.gen_pos, vocab, self.kgw_gamma).to(logits.device)
+                bias = self.kgw_delta * self.green
+            tok, tok_prob, tok_probs = propose(logits + bias.to(logits.dtype), temperature, None, self.rng)
 
-            if not watermarked or watermark_scope == "all":  # decide by the proposal itself
-                write, prob, probs = tok, tok_prob, tok_probs
-            else:  # greedy decisions on the model's own distribution; the watermark only picks fallback tokens
-                probs = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
-                prob, write = probs.max(dim=-1)
-            commit = torch.zeros_like(active)
-            if active.any():
-                confident = active & (prob > threshold)
-                if confident.any():
-                    commit = confident
-                else:  # topk, not argmax, to break ties the way the reference does
-                    commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
-                    write = torch.where(commit, tok, write)
+        if not self.watermarked or self.watermark_scope == "all":  # decide by the proposal itself
+            write, prob, probs = tok, tok_prob, tok_probs
+        else:  # greedy decisions on the model's own distribution; the watermark only picks fallback tokens
+            probs = torch.softmax(logits if temperature == 0 else logits.float() / temperature, dim=-1)
+            prob, write = probs.max(dim=-1)
+        commit = torch.zeros_like(active)
+        if active.any():
+            confident = active & (prob > self.threshold)
+            if confident.any():
+                commit = confident
+            else:  # topk, not argmax, to break ties the way the reference does
+                commit[torch.topk(torch.where(active, prob, -torch.inf), k=1).indices] = True
+                write = torch.where(commit, tok, write)
 
-            edit = torch.zeros_like(active)
-            if editing_threshold is not None:
-                edit = ~active & ~in_prompt & (prob > editing_threshold) & (write != block)
-                rows = edit.nonzero()[:, 0]
-                if len(rows):
-                    old = block[rows]
-                    old_p = probs[rows, old].float().tolist()
-                    ent = _entropy(logits[rows], temperature).tolist()
-                    for j, i in enumerate(rows.tolist()):
-                        edits.append(Edit(start + i - n_prompt, int(old[j]), int(write[i]), n_forward,
-                                          old_p[j], float(prob[i]), ent[j], not bool(active.any())))
+        edit = torch.zeros_like(active)
+        if self.editing_threshold is not None:
+            edit = ~active & ~self.in_prompt & (prob > self.editing_threshold) & (write != block)
+            rows = edit.nonzero()[:, 0]
+            if len(rows):
+                old = block[rows]
+                old_p = probs[rows, old].float().tolist()
+                ent = _entropy(logits[rows], temperature).tolist()
+                for j, i in enumerate(rows.tolist()):
+                    self.edits.append(Edit(start + i - self.n_prompt, int(old[j]), int(write[i]), self.n_forward,
+                                           old_p[j], float(prob[i]), ent[j], not bool(active.any())))
 
-            change = commit | edit
-            block[change] = write[change]
+        change = commit | edit
+        block[change] = write[change]
 
-            if not active.any() and not edit.any():
+        if (not active.any() and not edit.any()) or (
+            self.editing_threshold is None and not (block == mask_id).any()  # the reference runs one more no-op pass
+        ):
+            self._end_block()
+        self._next_forward()
+
+    def result(self) -> Generation:
+        out = self.x[self.n_prompt : self.n_prompt + self.gen_length].tolist()
+        hit_eos = self.eos_id in out
+        tokens = out[: out.index(self.eos_id)] if hit_eos else out
+        return Generation(tokens=tokens, hit_eos=hit_eos, n_forward=self.n_forward, edits=self.edits)
+
+
+@torch.no_grad()
+def generate(model: ModelFn, prompt_ids: torch.Tensor, **settings) -> Generation:
+    """Generate from a (1, prompt_len) prompt; `settings` are `Decoder`'s (mask_id and eos_id required).
+
+    `editing_threshold=None` turns editing off. temperature 0 is greedy; temperature > 0 needs exactly one of
+    `key` (keyed Gumbel noise, fixed per position) or `seed` (fresh multinomial noise every step). `kgw_key`
+    (greedy only) adds a green-list bias, scheme "position" or "prev" (`dlmcw.kgw`). `watermark_scope` is
+    "all" or "fallback" (module docstring).
+    """
+    dec = Decoder(prompt_ids, **settings)
+    device = prompt_ids.device
+    attn = block_attention_mask(dec.num_blocks, dec.block_length, device)
+    position_ids = torch.arange(len(dec.x), device=device)[None]
+    while not dec.done:
+        end = dec.end
+        dec.step(model(dec.x[None, :end], attn[:, :, :end, :end], position_ids[:, :end])[0, dec.start : end])
+    return dec.result()
+
+
+@torch.no_grad()
+def generate_batch(
+    model: BatchModelFn, decoders: Iterable[Decoder], batch_size: int
+) -> Iterator[tuple[int, Generation]]:
+    """Run `decoders` (all on one device, same block_length and mask_id) with up to `batch_size` per forward.
+
+    A finished sequence's slot is refilled from `decoders` at once (continuous batching). Yields
+    (index in `decoders`, Generation) as each sequence finishes, so not in input order.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    pending = iter(enumerate(decoders))
+    active: list[tuple[int, Decoder]] = []
+    while True:
+        while len(active) < batch_size:
+            nxt = next(pending, None)
+            if nxt is None:
                 break
-            if editing_threshold is None and not (block == mask_id).any():
-                break  # the reference runs one more no-op pass here; skipping it changes nothing
-
-        generated = x[0, n_prompt:end]
-        if not (generated == mask_id).any() and (generated == eos_id).any():
-            break
-
-    out = x[0, n_prompt : n_prompt + gen_length].tolist()
-    hit_eos = eos_id in out
-    tokens = out[: out.index(eos_id)] if hit_eos else out
-    return Generation(tokens=tokens, hit_eos=hit_eos, n_forward=n_forward, edits=edits)
+            if nxt[1].done:
+                yield nxt[0], nxt[1].result()
+            else:
+                active.append(nxt)
+        if not active:
+            return
+        decs = [d for _, d in active]
+        block_length, device = decs[0].block_length, decs[0].device
+        if any(d.block_length != block_length or d.mask_id != decs[0].mask_id for d in decs):
+            raise ValueError("decoders in one batch need the same block_length and mask_id")
+        ends = torch.tensor([d.end for d in decs], device=device)
+        length = int(ends.max())
+        x = torch.full((len(decs), length), decs[0].mask_id, dtype=torch.long, device=device)
+        for r, d in enumerate(decs):
+            x[r, : d.end] = d.x[: d.end]
+        pos = torch.arange(length, device=device)
+        blk = pos // block_length
+        real = pos[None, :] < ends[:, None]  # (B, L)
+        # 1 within each sequence's block-causal pattern, 0 where only block causality blocks, -1 on padding;
+        # a padding row attends to itself alone
+        both_real = real[:, :, None] & real[:, None, :]
+        allowed = both_real & (blk[None, :, None] >= blk[None, None, :])
+        allowed |= torch.eye(length, dtype=torch.bool, device=device)[None] & ~real[:, :, None]
+        attn = allowed.to(torch.int8) - (~(allowed | both_real)).to(torch.int8)  # int8: (B, L, L) can be large
+        position_ids = torch.where(real, pos[None, :], 0)
+        rows = torch.stack([torch.arange(d.start, d.end, device=device) for d in decs])
+        logits = model(x, attn[:, None], position_ids, rows)
+        still = []
+        for r, (i, d) in enumerate(active):
+            d.step(logits[r])
+            if d.done:
+                yield i, d.result()
+            else:
+                still.append((i, d))
+        active = still
